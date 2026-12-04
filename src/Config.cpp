@@ -16,10 +16,17 @@ void Config::load() {
 
   bool checkMigration = false;
 
-  if(!_preferences.begin("sysconfig", false)) {
-    error("[CONFIG] Impossible de charger la configuration.");
+  _loaded = _preferences.begin("sysconfig", false);
+  if(!_loaded) {
+    error("[CONFIG] Impossible de charger la configuration : sauvegarde désactivée jusqu'au redémarrage.");
   }
 
+  // Écran optionnel (Heltec V3).
+  displayEnabled(_preferences.getBool("screenOn", true));
+  displayBrightness(_preferences.getUChar("screenBright", 96));
+  displayTimeout(_preferences.getUShort("screenTimeout", 60));
+  displayFlip(_preferences.getBool("screenFlip", false));
+  displayAutoCycle(_preferences.getBool("screenCycle", false));
   // WIFI
   _developerMode = _preferences.getBool("developerMode", false);
   _portalPassword = _preferences.getString("portalPass", "admin");
@@ -56,6 +63,9 @@ void Config::load() {
   _mqttOpts.cleanSession  = _preferences.getBool("mqttClean", true);
 
   // Frisquet
+  const uint8_t storedBoilerId = _preferences.getUChar("boilerId", 0xFF);
+  _boilerIdKnown = BoilerIdentity::valid(storedBoilerId);
+  _boilerId = _boilerIdKnown ? storedBoilerId : BoilerIdentity::DEFAULT_ID;
   if(_preferences.isKey("networkID")) {
     _preferences.getBytes("networkID", &_networkId, sizeof(NetworkID));
   } else {
@@ -66,6 +76,11 @@ void Config::load() {
   _useConnectPassive = _preferences.getBool("useConnectPass", false);
   _useSondeExterieure = _preferences.getBool("useSondeExt", false);
   _useDS18B20 = _preferences.getBool("useDS18B20", false);
+  _useOpenMeteo = _preferences.getBool("useOpenMeteo", false);
+  _weatherLatitude = _preferences.getString("weatherLat", "");
+  _weatherLongitude = _preferences.getString("weatherLon", "");
+  _weatherLocation = _preferences.getString("weatherLocation", "");
+  useSondeExistante(!_useSondeExterieure && _preferences.getBool("probeExisting", false));
   _useSatelliteZ1 = _preferences.getBool("useSatelliteZ1", false);
   _useSatelliteZ2 = _preferences.getBool("useSatelliteZ2", false);
   _useSatelliteZ3 = _preferences.getBool("useSatelliteZ3", false);
@@ -90,10 +105,21 @@ void Config::load() {
 }
 
 void Config::save() {
+  if(!_loaded) {
+    error("[CONFIG] Sauvegarde refusée : la configuration n'a pas pu être lue au démarrage.");
+    return;
+  }
   if(!_preferences.begin("sysconfig", false)) {
     error("[CONFIG] Impossible de sauvegarder la configuration.");
+    return;
   }
 
+  // Écran optionnel (Heltec V3).
+  _preferences.putBool("screenOn", displayEnabled());
+  _preferences.putUChar("screenBright", displayBrightness());
+  _preferences.putUShort("screenTimeout", displayTimeout());
+  _preferences.putBool("screenFlip", displayFlip());
+  _preferences.putBool("screenCycle", displayAutoCycle());
   // WIFI
   _preferences.putBool("developerMode", _developerMode);
   _preferences.putString("portalPass", _portalPassword);
@@ -127,10 +153,16 @@ void Config::save() {
 
   // Frisquet
   _preferences.putBytes("networkID", &_networkId, sizeof(NetworkID));
+  _preferences.putUChar("boilerId", _boilerIdKnown ? _boilerId : 0xFF);
   _preferences.putBool("useConnect", _useConnect);
   _preferences.putBool("useConnectPass", _useConnectPassive);
   _preferences.putBool("useSondeExt", _useSondeExterieure);
   _preferences.putBool("useDS18B20", _useDS18B20);
+  _preferences.putBool("useOpenMeteo", _useOpenMeteo);
+  _preferences.putString("weatherLat", _weatherLatitude);
+  _preferences.putString("weatherLon", _weatherLongitude);
+  _preferences.putString("weatherLocation", _weatherLocation);
+  _preferences.putBool("probeExisting", _useSondeExistante);
   _preferences.putBool("useSatelliteZ1", _useSatelliteZ1);
   _preferences.putBool("useSatelliteZ2", _useSatelliteZ2);
   _preferences.putBool("useSatelliteZ3", _useSatelliteZ3);

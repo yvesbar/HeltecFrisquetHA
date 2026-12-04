@@ -55,6 +55,7 @@ class Satellite : public FrisquetDevice {
         bool recupererTemperatureCDC();
 
         bool onReceive(byte* donnees, size_t length);
+        void pollObservation();
 
         MODE getMode();
         void setMode(MODE mode);
@@ -62,6 +63,7 @@ class Satellite : public FrisquetDevice {
         String getNomMode();
 
         void setEcrasement(bool ecrasement) {
+            if (_ecrasement != ecrasement && radio().ownsObservation(getId())) radio().cancelObservation();
             _ecrasement = ecrasement;
             if(_zone.getSource() == Zone::SOURCE::SATELLITE_PHYSIQUE) _zone.setPilotageActif(ecrasement);
         }
@@ -78,12 +80,19 @@ class Satellite : public FrisquetDevice {
         Zone& _zone;
         Chaudiere& _chaudiere;
 
-        uint32_t _lastEnvoiConsigne = 0;
+        RadioSchedule _consigneSchedule;
+        uint32_t _lastDirectChange = 0;
+        bool _consigneWindowActive = false;
+        uint32_t _consigneWindowStarted = 0;
+        uint32_t _consigneWindowDuration = 0;
         uint32_t _lastRecuperationTemperatureCDC = 0;
         RadioSchedule _cdcSchedules[2];
         bool _initialReadPending = true;
         bool _modeVirtuel = false;
         bool _ecrasement = false;
+        bool _observationPending = false;
+        byte _observationPacket[23] = {};
+        bool applyObservation(byte* request, byte* reply, size_t length);
 
         MODE decodeModeFromRaw(uint8_t rawMode) const;
         uint8_t encodeModeForSend(MODE mode) const;

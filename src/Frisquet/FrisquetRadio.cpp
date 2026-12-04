@@ -53,7 +53,7 @@ bool FrisquetRadio::bufferUnexpectedPacket(const byte* donnees, size_t length) {
     return false;
 }
 
-bool FrisquetRadio::popBufferedPacket(byte* donnees, size_t& length, float* rssi) {
+bool FrisquetRadio::popBufferedPacket(byte* donnees, size_t& length, float* rssi, uint32_t* reception) {
     purgeBufferedPackets();
 
     for (BufferedPacket& packet : _rxBuffer) {
@@ -67,6 +67,7 @@ bool FrisquetRadio::popBufferedPacket(byte* donnees, size_t& length, float* rssi
 
         memcpy(donnees, packet.data, length);
         if (rssi) *rssi = packet.rssi;
+        if (reception) *reception = packet.timestamp;
         if (length >= sizeof(RadioTrameHeader)) {
             RadioTrameHeader header;
             memcpy(&header, donnees, sizeof(header));
@@ -93,6 +94,10 @@ bool FrisquetRadio::hasBufferedPacket() {
     return false;
 }
 
+bool FrisquetRadio::hasPendingPacket() {
+    return receivedFlag || hasReceivedPacket() || hasBufferedPacket();
+}
+
 int16_t FrisquetRadio::sendAsk(
     uint8_t idExpediteur, 
     uint8_t idDestinataire, 
@@ -105,6 +110,7 @@ int16_t FrisquetRadio::sendAsk(
     size_t& length,
     uint8_t retry
 ) {
+    if (busy()) return ERR_BUSY;
     
     struct {
         RadioTrameHeader header;
@@ -138,7 +144,7 @@ int16_t FrisquetRadio::sendAsk(
         if(err == RADIOLIB_ERR_NONE || err == RADIOLIB_ERR_ADDRESS_NOT_FOUND) {
             break;
         }
-    } while (--attempts > 0);
+    } while (--attempts > 0 && transmitWindowOpen(100));
 
     interruptReceive = false;
     startReceive();
@@ -160,6 +166,7 @@ int16_t FrisquetRadio::sendInit(
     byte* donneesReception, 
     size_t& length
 ) {
+    if (busy()) return ERR_BUSY;
 
     struct {
         RadioTrameHeader header;
@@ -198,7 +205,7 @@ int16_t FrisquetRadio::sendInit(
             break;
         }
         delay(30);
-    } while (retry++ < 5);
+    } while (retry++ < 5 && transmitWindowOpen(100));
 
     interruptReceive = false;
     startReceive();
@@ -215,6 +222,7 @@ int16_t FrisquetRadio::sendAnswer(
     byte* donneesEnvoi, 
     uint8_t longueurDonnees
 ) {
+    if (busy()) return ERR_BUSY;
 
     FrisquetRadio::RadioTrameHeader header;
 
@@ -251,6 +259,26 @@ int16_t FrisquetRadio::sendAnswer(
     return err;
 }
 
+// Sélection commune aux réceptions bloquantes et coopératives. L'association
+// figure dans la trame, mais n'est pas un critère de sélection. Un refus 0x83
+// reprend les identifiants de la demande, comme une réponse. Une trame d'un
+// autre échange, refus compris, est conservée dans le tampon logiciel.
+int16_t FrisquetRadio::selectPacket(const byte* data, size_t length, const RadioTrameHeader& expected) {
+    if (length < sizeof(RadioTrameHeader)) return RADIOLIB_ERR_RX_TIMEOUT;
+    logRadio(true, data, length, getLastPacketRSSI());
+    RadioTrameHeader header;
+    memcpy(&header, data, sizeof(header));
+    if (header.idExpediteur == expected.idExpediteur &&
+        header.idDestinataire == expected.idDestinataire &&
+        header.idMessage == expected.idMessage &&
+        header.idReception == expected.idReception) {
+        if (header.type == expected.type) return RADIOLIB_ERR_NONE;
+        if (header.type == 0x83) return RADIOLIB_ERR_ADDRESS_NOT_FOUND;
+    }
+    bufferUnexpectedPacket(data, length);
+    return RADIOLIB_ERR_RX_TIMEOUT;
+}
+
 int16_t FrisquetRadio::receiveExpected(
     uint8_t idExpediteur, 
     uint8_t idDestinataire, 
@@ -264,6 +292,7 @@ int16_t FrisquetRadio::receiveExpected(
     bool useReadData,
     bool keepReceiving
 ) {
+    if (busy()) return ERR_BUSY;
     if (retry == 0) return RADIOLIB_ERR_RX_TIMEOUT;
     interruptReceive = true;
     // Cette fonction prend en charge la réception en attente. Son événement
@@ -272,14 +301,33 @@ int16_t FrisquetRadio::receiveExpected(
 
     byte buff[RADIOLIB_SX126X_MAX_PACKET_LENGTH];
     int16_t err;
-    RadioTrameHeader radioTrameHeader;
+    RadioTrameHeader expected;
+    expected.idExpediteur = idExpediteur;
+    expected.idDestinataire = idDestinataire;
+    expected.idAssociation = idAssociation;
+    expected.idMessage = idMessage;
+    expected.idReception = idReception;
+    expected.type = type;
+
+    if (_txWindowActive && !keepReceiving && !useReadData) {
+        err = startReceive();
+        if (err != RADIOLIB_ERR_NONE) {
+            interruptReceive = false;
+            return err;
+        }
+        keepReceiving = true;
+    }
 
     do {
+        if (!transmitWindowOpen()) {
+            err = RADIOLIB_ERR_RX_TIMEOUT;
+            break;
+        }
         if (keepReceiving) {
             // Ne pas interrompre une réponse déjà en cours de réception.
             // Même fenêtre que receive() à 25 kbit/s : 5 * 255 * 8 / 25000.
             const uint32_t waitStarted = millis();
-            while (!hasReceivedPacket() && millis() - waitStarted < 408U) {
+            while (!hasReceivedPacket() && millis() - waitStarted < 408U && transmitWindowOpen()) {
                 delay(1);
             }
             if (!hasReceivedPacket()) {
@@ -310,33 +358,16 @@ int16_t FrisquetRadio::receiveExpected(
         }
 
         size_t len = this->getPacketLength();
-
-        if(len < sizeof(radioTrameHeader)) {
-            err = RADIOLIB_ERR_RX_TIMEOUT;
-            continue;
-        }
-        
-        logRadio(true, (byte*)buff, len, getLastPacketRSSI());
-
-        memcpy(&radioTrameHeader, buff, sizeof(radioTrameHeader));
-        if( radioTrameHeader.idExpediteur == idExpediteur && 
-            radioTrameHeader.idDestinataire == idDestinataire && 
-            radioTrameHeader.idMessage == idMessage &&
-            radioTrameHeader.idReception ==  idReception &&
-            radioTrameHeader.type ==  type
-        ) {
+        err = selectPacket(buff, len, expected);
+        if(err == RADIOLIB_ERR_NONE) {
             if(length == 0 || len < length) {
                 length = len;   
             }
             memcpy(donnees, buff, length);
             break;
-        } else {
-            if(radioTrameHeader.type != type && radioTrameHeader.type == 0x83) {
-                err = RADIOLIB_ERR_ADDRESS_NOT_FOUND;
-                break;
-            }
-            bufferUnexpectedPacket(buff, len);
-            err = RADIOLIB_ERR_RX_TIMEOUT;
+        }
+        if(err == RADIOLIB_ERR_ADDRESS_NOT_FOUND) {
+            break;
         }
     } while (--retry > 0);
 
@@ -347,5 +378,231 @@ int16_t FrisquetRadio::receiveExpected(
 }
 
 void FrisquetRadio::setNetworkID(NetworkID networkID) {
+    cancelOperations();
     this->setSyncWord(networkID.bytes, sizeof(networkID.bytes));
+}
+
+bool FrisquetRadio::beginObservation(uint8_t owner, const RadioTrameHeader& expected) {
+    if (busy()) return false;
+    _observation.owner = owner;
+    _observation.expected = expected;
+    _observation.remaining = 15;
+    _observation.length = 0;
+    _observation.deadline = millis() + 300U;
+    _observation.phase = ObservationPhase::Guard;
+    // RX a déjà été réarmé par le manager. Conserver le premier paquet dans
+    // le FIFO pendant les 300 ms, comme avant ; la boucle applicative est libérée.
+    interruptReceive = true;
+    receivedFlag = false;
+    return true;
+}
+
+bool FrisquetRadio::ownsObservation(uint8_t owner) const {
+    return _observation.phase != ObservationPhase::Idle && _observation.owner == owner;
+}
+
+bool FrisquetRadio::observationReady(uint8_t owner) const {
+    return _observation.phase == ObservationPhase::Ready && _observation.owner == owner;
+}
+
+void FrisquetRadio::finishObservation(int16_t result) {
+    // La réservation reste active jusqu'à la consommation du résultat.
+    // Le réarmement de l'écoute suivante ne change pas le résultat déjà reçu.
+    startReceive();
+    _observation.result = result;
+    _observation.phase = ObservationPhase::Ready;
+    interruptReceive = false;
+    receivedFlag = false;
+}
+
+void FrisquetRadio::pollObservation() {
+    if (_observation.phase == ObservationPhase::Idle ||
+        _observation.phase == ObservationPhase::Ready) return;
+    const uint32_t now = millis();
+    const bool expired = static_cast<int32_t>(now - _observation.deadline) >= 0;
+    const bool first = _observation.phase == ObservationPhase::Guard;
+    if (first && !expired) return;
+    if (!first && !hasReceivedPacket() && !expired) return;
+
+    // Une tentative au maximum par appel. La première lit immédiatement le
+    // FIFO après la garde ; les 14 suivantes attendent un IRQ ou 408 ms.
+    --_observation.remaining;
+    int16_t result = RADIOLIB_ERR_RX_TIMEOUT;
+    if (first || hasReceivedPacket()) {
+        receivedFlag = false;
+        result = readData(_operationData, 0);
+        if (result == RADIOLIB_ERR_NONE) {
+            _observation.length = getPacketLength();
+            result = selectPacket(_operationData, _observation.length, _observation.expected);
+            if (result == RADIOLIB_ERR_NONE || result == RADIOLIB_ERR_ADDRESS_NOT_FOUND) {
+                finishObservation(result);
+                return;
+            }
+        }
+    }
+    if (!_observation.remaining) {
+        finishObservation(result);
+        return;
+    }
+    const int16_t restart = startReceive();
+    if (restart != RADIOLIB_ERR_NONE) {
+        finishObservation(restart);
+        return;
+    }
+    _observation.phase = ObservationPhase::Receive;
+    _observation.deadline = millis() + 408U;
+}
+
+int16_t FrisquetRadio::takeObservation(uint8_t owner, byte* data, size_t& length) {
+    if (!observationReady(owner)) return ERR_BUSY;
+    const int16_t result = _observation.result;
+    if (result == RADIOLIB_ERR_NONE) {
+        if (length == 0 || _observation.length < length) length = _observation.length;
+        memcpy(data, _operationData, length);
+    } else {
+        length = 0;
+    }
+    _observation.phase = ObservationPhase::Idle;
+    return result;
+}
+
+void FrisquetRadio::cancelObservation() {
+    if (_observation.phase == ObservationPhase::Idle) return;
+    // Observation uniquement : aucun TX à interrompre ni commande à réémettre.
+    _observation.phase = ObservationPhase::Idle;
+    receivedFlag = false;
+    interruptReceive = false;
+    startReceive();
+}
+
+bool FrisquetRadio::beginRead(uint8_t owner, const RadioTrameHeader& request,
+                             fword address, fword words, uint8_t retry) {
+    if (busy() || retry == 0) return false;
+    _read.owner = owner;
+    _read.request.header = request;
+    _read.request.header.type = MessageType::READ;
+    _read.request.body.adresseMemoire = address;
+    _read.request.body.tailleMemoire = words;
+    _read.request.header.answer(_read.expected);
+    _read.retry = retry;
+    _read.sendsRemaining = retry;
+    _read.receivesRemaining = 0;
+    _read.length = 0;
+    _read.deadline = millis() + 30U;
+    _read.phase = ReadPhase::Guard;
+    interruptReceive = true;
+    receivedFlag = false;
+    return true;
+}
+
+bool FrisquetRadio::ownsRead(uint8_t owner) const {
+    return _read.phase != ReadPhase::Idle && _read.owner == owner;
+}
+
+bool FrisquetRadio::readReady(uint8_t owner) const {
+    return _read.phase == ReadPhase::Ready && _read.owner == owner;
+}
+
+void FrisquetRadio::finishRead(int16_t result) {
+    // Le réarmement de l'écoute suivante ne change pas le résultat déjà reçu.
+    startReceive();
+    _read.result = result;
+    _read.phase = ReadPhase::Ready;
+    interruptReceive = false;
+    receivedFlag = false;
+}
+
+void FrisquetRadio::retryRead(int16_t result) {
+    if (!_read.sendsRemaining) {
+        finishRead(result);
+        return;
+    }
+    const int16_t restart = startReceive();
+    if (restart != RADIOLIB_ERR_NONE) {
+        finishRead(restart);
+        return;
+    }
+    _read.phase = ReadPhase::Guard;
+    _read.deadline = millis() + 30U;
+}
+
+void FrisquetRadio::pollRead() {
+    if (_read.phase == ReadPhase::Idle || _read.phase == ReadPhase::Ready) return;
+    const bool expired = static_cast<int32_t>(millis() - _read.deadline) >= 0;
+    if (_read.phase == ReadPhase::Guard) {
+        if (!expired) return;
+        --_read.sendsRemaining;
+        logRadio(false, (byte*)&_read.request, sizeof(_read.request));
+        const int16_t result = transmit((byte*)&_read.request, sizeof(_read.request));
+        if (result != RADIOLIB_ERR_NONE) {
+            retryRead(result);
+            return;
+        }
+        // Ne pas intercaler une boucle applicative entre fin TX et début RX :
+        // la chaudière peut répondre avant le prochain passage du manager.
+        receivedFlag = false;
+        const int16_t restart = startReceive();
+        if (restart != RADIOLIB_ERR_NONE) {
+            finishRead(restart);
+            return;
+        }
+        _read.receivesRemaining = _read.retry;
+        _read.phase = ReadPhase::Receive;
+        _read.deadline = millis() + 408U;
+        return;
+    }
+
+    if (!hasReceivedPacket() && !expired) return;
+    --_read.receivesRemaining;
+    int16_t result = RADIOLIB_ERR_RX_TIMEOUT;
+    if (hasReceivedPacket()) {
+        receivedFlag = false;
+        result = readData(_operationData, 0);
+        if (result == RADIOLIB_ERR_NONE) {
+            _read.length = getPacketLength();
+            result = selectPacket(_operationData, _read.length, _read.expected);
+            if (result == RADIOLIB_ERR_NONE || result == RADIOLIB_ERR_ADDRESS_NOT_FOUND) {
+                finishRead(result);
+                return;
+            }
+        }
+    }
+    if (!_read.receivesRemaining) {
+        retryRead(result);
+        return;
+    }
+    const int16_t restart = startReceive();
+    if (restart != RADIOLIB_ERR_NONE) {
+        finishRead(restart);
+        return;
+    }
+    _read.deadline = millis() + 408U;
+}
+
+int16_t FrisquetRadio::takeRead(uint8_t owner, byte* data, size_t& length) {
+    if (!readReady(owner)) return ERR_BUSY;
+    const int16_t result = _read.result;
+    if (result == RADIOLIB_ERR_NONE) {
+        if (_read.length < length) length = _read.length;
+        memcpy(data, _operationData, length);
+    } else {
+        length = 0;
+    }
+    _read.phase = ReadPhase::Idle;
+    return result;
+}
+
+void FrisquetRadio::cancelRead() {
+    // Invalider aussi une collecte entre deux lectures, sans transaction active.
+    ++_operationGeneration;
+    if (_read.phase == ReadPhase::Idle) return;
+    _read.phase = ReadPhase::Idle;
+    receivedFlag = false;
+    interruptReceive = false;
+    startReceive();
+}
+
+void FrisquetRadio::cancelOperations() {
+    cancelObservation();
+    cancelRead();
 }

@@ -1,4 +1,5 @@
 #include "SondeExterieure.h"
+#include "NumberParsing.h"
 #include <math.h>
 
 void SondeExterieure::loadConfig() {
@@ -58,7 +59,7 @@ bool SondeExterieure::envoyerTemperatureExterieure() {
         length = sizeof(donnees);
         err = this->radio().sendInit(
             this->getId(), 
-            ID_CHAUDIERE, 
+            getConfig().boilerId(),
             this->getIdAssociation(),
             this->incrementIdMessage(),
             0x01, 
@@ -77,8 +78,7 @@ bool SondeExterieure::envoyerTemperatureExterieure() {
             continue;
         }
 
-        Date date = Date(donnees.date);
-        setDate(date);
+        setDateRecue(donnees.date);
         
         return true;
     } while(retry++ < 1);
@@ -103,7 +103,7 @@ void SondeExterieure::begin() {
     _mqttEntities.tempExterieure.id = "temperatureExterieure";
     _mqttEntities.tempExterieure.name = "Température extérieure";
     _mqttEntities.tempExterieure.component = "sensor";
-    if(! getConfig().useDS18B20()) {
+    if(!getConfig().useDS18B20() && !getConfig().useOpenMeteo()) {
         _mqttEntities.tempExterieure.component = "number";
     } 
     _mqttEntities.tempExterieure.stateTopic = MqttTopic(MqttManager::compose({device->baseTopic, "sondeExterieure", "temperatureExterieure"}), 0, true);
@@ -116,22 +116,42 @@ void SondeExterieure::begin() {
     _mqttEntities.tempExterieure.set("mode", "box");
     _mqttEntities.tempExterieure.set("step", "0.1");
     mqtt().onCommand(_mqttEntities.tempExterieure, [&](const String& payload) {
-            float temperature = payload.toFloat();
-            if(!isnan(temperature)) {
+            if (getConfig().useOpenMeteo() || getConfig().useDS18B20()) return;
+            float temperature;
+            if(NumberParsing::finiteDecimal(payload.c_str(), temperature)) {
                 info("[SONDE EXTERIEURE] Modification manuelle de la température extérieure à %0.2f.", temperature);
-                setTemperatureExterieure(payload.toFloat());
+                setTemperatureExterieure(temperature);
                 mqtt().publishState(_mqttEntities.tempExterieure, getTemperatureExterieure());
             }
         });
     mqtt().removeEntityDiscovery(*device, _mqttEntities.tempExterieure,
         _mqttEntities.tempExterieure.component == "number" ? "sensor" : "number");
     mqtt().registerEntity(*device, _mqttEntities.tempExterieure, true);
+    if (getConfig().useOpenMeteo()) {
+        float lat, lon;
+        if (!NumberParsing::finiteDecimal(getConfig().weatherLatitude().c_str(), lat)
+            || !NumberParsing::finiteDecimal(getConfig().weatherLongitude().c_str(), lon)
+            || !_weather.begin(lat, lon)) {
+            error("[OPEN-METEO] Impossible de démarrer la récupération météo.");
+        }
+        publishMqtt();
+    }
 }
 
 void SondeExterieure::loop() {
+    if (getConfig().useOpenMeteo()) {
+        float temperature;
+        if (_weather.poll(temperature)) {
+            if (isfinite(temperature)) setTemperatureExterieure(temperature);
+            else _temperatureExterieure = NAN;
+            publishMqtt();
+        }
+        _weather.refreshAt(RadioSchedule::clockSeconds());
+        if (_weatherMqttPending && uint32_t(millis() - _weatherMqttAttempt) >= 1000) publishMqtt();
+    }
 
     if(estAssocie()) {
-        if (_temperatureSchedule.due(600, 240)) { // :04, :14, :24, :34, :44, :54
+        if (_temperatureSchedule.dueOutdoorTemperature()) { // HH:x9:49, toutes les 10 minutes
             info("[SONDE EXTERIEURE] Envoi de la température extérieure.");
             // Récupération de la température si DS18B20 activé.
             if(_ds18b20 != nullptr && _ds18b20->isReady()) {
@@ -156,6 +176,13 @@ void SondeExterieure::loop() {
 }
 
 void SondeExterieure::publishMqtt() {
+    if (getConfig().useOpenMeteo()) {
+        _weatherMqttAttempt = millis();
+        _weatherMqttPending = isnan(getTemperatureExterieure())
+            ? !mqtt().publishState(_mqttEntities.tempExterieure, String("None"))
+            : !mqtt().publishState(_mqttEntities.tempExterieure, getTemperatureExterieure());
+        return;
+    }
     if(!isnan(getTemperatureExterieure())) {
         mqtt().publishState(_mqttEntities.tempExterieure, getTemperatureExterieure());
     }

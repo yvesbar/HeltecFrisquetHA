@@ -2,6 +2,14 @@
 #include <math.h>
 #include "../Buffer.h"
 
+// Le transport accepte une réponse plus courte que la structure attendue et
+// renvoie alors la longueur reçue. Exiger la taille complète et une longueur
+// annoncée cohérente avant de lire l'état chaudière, la date ou une température.
+static bool reponseComplete(const void* reponse, size_t recu, size_t attendu) {
+    const size_t entete = sizeof(FrisquetRadio::RadioTrameHeader);
+    return recu == attendu && static_cast<const byte*>(reponse)[entete] == attendu - entete - 1;
+}
+
 void Satellite::loadConfig() {
     getPreferences().begin((String("satCfgZ") + String(getNumeroZone())).c_str(), false);
     setIdAssociation(getPreferences().getUChar("idAssociation", 0xFF));
@@ -67,25 +75,25 @@ void Satellite::loop() {
         return;
     }
 
-    if(firstLoop) {
-        firstLoop = false;
-        recupererInfosChaudiere();
-        if (this->getId() == ID_ZONE_1 && !cdcGereeParConnect) {
-            if (recupererTemperatureCDC()) {
-                _lastRecuperationTemperatureCDC = millis();
-            } else {
-                error("[SATELLITE Z%d] Échec de la récupération initiale de la température CDC.", getNumeroZone());
-            }
-            _cdcSchedules[0].due(600, 180);
-            _cdcSchedules[1].due(600, 480);
+    // Une commande locale est prioritaire et ne décale pas le cycle fixe.
+    // Mémoriser la tentative même en cas d'échec pour éviter de réémettre à
+    // chaque loop() hors créneau ; les prochains essais seront périodiques.
+    const uint32_t changement = _zone.getLastChange();
+    if (changement > _zone.getLastEnvoi() && changement != _lastDirectChange) {
+        _lastDirectChange = changement;
+        info("[SATELLITE Z%d] Envoi direct après modification de consigne.", getNumeroZone());
+        if (envoyerConsigne()) {
+            firstLoop = false; // La réponse fournit aussi la date et l'état.
+            _zone.refreshLastEnvoi();
+            incrementIdMessage(3);
+            _consigneSchedule.dueSatellite(getNumeroZone());
+            _consigneWindowActive = false;
+            _zone.publishMqtt();
+            publishMqtt();
+        } else {
+            error("[SATELLITE Z%d] Échec de l'envoi direct : attente du créneau périodique.", getNumeroZone());
         }
-        publishMqtt();
-        switch (_zone.getNumeroZone()) {
-            case 1: if (getConfig().useZone1() && !cdcGereeParConnect) _zone.publishMqtt(); break;
-            case 2: if (getConfig().useZone2() && !cdcGereeParConnect) _zone.publishMqtt(); break;
-            case 3: if (getConfig().useZone3() && !cdcGereeParConnect) _zone.publishMqtt(); break;
-            default: break;
-        }
+        return;
     }
 
     // Sans Connect : :03 et :08 de chaque tranche, hors créneaux des satellites.
@@ -102,22 +110,49 @@ void Satellite::loop() {
         delay(100);
     }
 
-    if ((_zone.getLastChange() > _zone.getLastEnvoi() && (_zone.getLastChange() + 15000) < now ) || now - _lastEnvoiConsigne >= 600000  ) { // dernier changement ou 10 minutes
+    // Une fenêtre par cycle. Un échec peut être réessayé dans cette fenêtre,
+    // sans réinitialiser sa durée à chaque passage dans loop().
+    if (_consigneSchedule.dueSatellite(getNumeroZone())) {
+        _consigneWindowStarted = millis();
+        const uint32_t end = 30 + 24 * getNumeroZone();
+        // TimeLib expose les secondes entières : réserver la seconde courante
+        // pour ne jamais prolonger le créneau après une remise à l'heure.
+        _consigneWindowDuration = (end - RadioSchedule::clockSeconds() % 600 - 1) * 1000UL;
+        _consigneWindowActive = true;
+    }
+    if (!_consigneWindowActive) return;
+    const uint32_t elapsed = millis() - _consigneWindowStarted;
+    if (elapsed + 100 >= _consigneWindowDuration ||
+        !RadioSchedule::satelliteWindow(RadioSchedule::clockSeconds(), getNumeroZone())) {
+        _consigneWindowActive = false;
+        return;
+    }
+    FrisquetRadio::TransmitWindow window(radio(), _consigneWindowDuration - elapsed);
+
+    if (firstLoop) {
+        // La mise à l'heure peut déplacer notre créneau : le revérifier au
+        // passage suivant avant d'envoyer les consignes.
+        if (recupererDate()) firstLoop = false;
+        return;
+    }
+
+    if (isnan(_zone.getTemperatureAmbiante()) || isnan(_zone.getTemperatureConsigne())
+        || _zone.getMode() == Zone::MODE_ZONE::INCONNU) {
+        if (recupererInfosChaudiere()) {
+            _consigneWindowActive = false;
+            publishMqtt();
+            _zone.publishMqtt();
+        }
+    } else {
         info("[SATELLITE Z%d] Envoi de la consigne.", getNumeroZone());
-        _zone.refreshLastEnvoi();
-            if(envoyerConsigne()) {
-                incrementIdMessage(3);
-                _lastEnvoiConsigne = now;
-                switch (_zone.getNumeroZone()) {
-                    case 1: if (getConfig().useZone1()) _zone.publishMqtt(); break;
-                    case 2: if (getConfig().useZone2()) _zone.publishMqtt(); break;
-                    case 3: if (getConfig().useZone3()) _zone.publishMqtt(); break;
-                    default: break;
-                }
-                publishMqtt();
-            } else {
-            error("[SATELLITE Z%d] Echec de l'envoi.", getNumeroZone());
-            _lastEnvoiConsigne = now <= 60000 ? 1 : now - 60000;
+        if(envoyerConsigne()) {
+            _consigneWindowActive = false;
+            _zone.refreshLastEnvoi();
+            incrementIdMessage(3);
+            _zone.publishMqtt();
+            publishMqtt();
+        } else {
+            error("[SATELLITE Z%d] Échec de l'envoi : réessai dans le créneau disponible.", getNumeroZone());
         }
     }
 }
@@ -169,7 +204,7 @@ bool Satellite::recupererInfosChaudiere() {
         length = sizeof(donneesZones_t);
         err = this->radio().sendAsk(
             this->getId(), 
-            ID_CHAUDIERE, 
+            getConfig().boilerId(),
             this->getIdAssociation(),
             this->incrementIdMessage(),
             0x01,
@@ -179,14 +214,13 @@ bool Satellite::recupererInfosChaudiere() {
             length
         );
         
-        if(err != RADIOLIB_ERR_NONE) {
+        if(err != RADIOLIB_ERR_NONE || !reponseComplete(&donneesZones, length, sizeof(donneesZones))) {
             delay(30);
             continue;
         }
 
         setEtatChaudiere(donneesZones.etatChaudiere);
-        Date date = donneesZones.date;
-        setDate(date);
+        setDateRecue(donneesZones.date);
         
         return true;
     } while(retry++ < 1);
@@ -205,14 +239,15 @@ bool Satellite::recupererTemperatureCDC() {
         temperature16 temperatureCDC;
     } donneesTemperatureCDC;
 
-    size_t length = sizeof(donneesTemperatureCDC_t);
+    size_t length = 0;
     int16_t err;
 
     uint8_t retry = 0;
     do {
+        length = sizeof(donneesTemperatureCDC_t);
         err = this->radio().sendAsk(
             this->getId(),
-            ID_CHAUDIERE,
+            getConfig().boilerId(),
             this->getIdAssociation(),
             this->incrementIdMessage(),
             0x01,
@@ -222,7 +257,8 @@ bool Satellite::recupererTemperatureCDC() {
             length
         );
 
-        if(err != RADIOLIB_ERR_NONE) {
+        if(err != RADIOLIB_ERR_NONE
+            || !reponseComplete(&donneesTemperatureCDC, length, sizeof(donneesTemperatureCDC))) {
             delay(30);
             continue;
         }
@@ -288,7 +324,7 @@ bool Satellite::envoyerTemperatureAmbiante() {
         length = sizeof(donneesZones_t);
         err = this->radio().sendInit(
             this->getId(), 
-            ID_CHAUDIERE, 
+            getConfig().boilerId(),
             this->getIdAssociation(),
             this->incrementIdMessage(),
             0x01, 
@@ -302,14 +338,13 @@ bool Satellite::envoyerTemperatureAmbiante() {
             length
         );
         
-        if(err != RADIOLIB_ERR_NONE) {
+        if(err != RADIOLIB_ERR_NONE || !reponseComplete(&donneesZones, length, sizeof(donneesZones))) {
             delay(30);
             continue;
         }
 
         setEtatChaudiere(donneesZones.etatChaudiere);
-        Date date = donneesZones.date;
-        setDate(date);
+        setDateRecue(donneesZones.date);
         
         return true;
     } while(retry++ < 1);
@@ -403,7 +438,7 @@ bool Satellite::envoyerConsigne() {
         length = sizeof(donneesZones_t);
         err = this->radio().sendInit(
             this->getId(), 
-            ID_CHAUDIERE, 
+            getConfig().boilerId(),
             this->getIdAssociation(),
             this->incrementIdMessage(),
             0x01, 
@@ -417,7 +452,7 @@ bool Satellite::envoyerConsigne() {
             length
         );
         
-        if(err != RADIOLIB_ERR_NONE) {
+        if(err != RADIOLIB_ERR_NONE || !reponseComplete(&donneesZones, length, sizeof(donneesZones))) {
             delay(30);
             continue;
         }
@@ -427,8 +462,7 @@ bool Satellite::envoyerConsigne() {
         else _zone.confirmerMode();
         debug("[SATELLITE Z%d] Retour état chaudière : 0x%02X", getNumeroZone(), donneesZones.etatChaudiere);
         debug("[SATELLITE Z%d] Retour état chaudière : %s", getNumeroZone(), getEtatChaudiere().getLibelle().c_str());
-        Date date = donneesZones.date;
-        setDate(date);
+        setDateRecue(donneesZones.date);
         
         return true;
     } while(retry++ < 1);
@@ -436,7 +470,7 @@ bool Satellite::envoyerConsigne() {
     return false;
 }
 
-bool Satellite::onReceive(byte* donnees, size_t length) { 
+bool Satellite::onReceive(byte* donnees, size_t length) {
     if(length < sizeof(FrisquetRadio::RadioTrameHeader)) {
         return false;
     }
@@ -461,6 +495,10 @@ bool Satellite::onReceive(byte* donnees, size_t length) {
                 configurationBuffer.getBytes(parametres, sizeof(parametres));
                 Zone::Programmation programmation;
                 configurationBuffer.getBytes((byte*)&programmation, sizeof(programmation));
+                if(header->idDestinataire == getConfig().boilerId() && header->idAssociation == getIdAssociation()
+                   && _zone.reconnaitreReglages(donnees + sizeof(*header) + sizeof(requete), 48)) {
+                    info("[SATELLITE Z%d] Commande confirmée par les réglages A154 du satellite.", getNumeroZone());
+                }
                 _zone.setProgrammation(programmation, true);
                 _zone.saveConfig();
                 info("[SATELLITE Z%d] Programmation hebdomadaire reçue.", getNumeroZone());
@@ -468,140 +506,26 @@ bool Satellite::onReceive(byte* donnees, size_t length) {
             }
         }
 
-        if(length == 23 && header->type == FrisquetRadio::MessageType::INIT && header->idExpediteur == this->getId() && header->idMessage != getIdMessage()) { // Réception en écoute
+        if(length == 23 && header->type == FrisquetRadio::MessageType::INIT && header->idExpediteur == this->getId() && header->idMessage != getIdMessage()
+           && BoilerIdentity::valid(header->idDestinataire)) { // Réception en écoute
             FrisquetRadio::RadioTrameInit* requete = (FrisquetRadio::RadioTrameInit*) readBuffer.getBytes(sizeof(FrisquetRadio::RadioTrameInit));
-            if(requete->adresseMemoireEcriture.toUInt16() == 0xA02F && requete->tailleMemoireEcriture.toUInt16() == 0x0004) { // Envoi consigne
+            const uint16_t adresseConsigne = 0xA02F + (0x0005 * (getNumeroZone() - 1));
+            if(!header->isAck() && getNumeroZone() >= 1 && getNumeroZone() <= 3 &&
+               requete->adresseMemoireEcriture.toUInt16() == adresseConsigne &&
+               requete->tailleMemoireEcriture.toUInt16() == 0x0004 &&
+               requete->longueurDonneesEcriture == 8) { // Envoi consigne de cette zone
 
-                struct donneesSatellite_t {
-                    temperature16 temperatureAmbiante; 
-                    temperature16 temperatureConsigne;
-                    uint8_t i1 = 0x00; 
-                    uint8_t mode = 0x00; // 0x01 Confort, 0x02 Reduit, etc.
-                    uint8_t i2[2] = {0};
-                }* donneesSatellite = (donneesSatellite_t*) readBuffer.getBytes(sizeof(*donneesSatellite));
-                
-                //info("[SATELLITE Z%d] Interception envoi consigne.", getNumeroZone());
-
-                uint8_t retry = 0;
-                int16_t err;
-                
-                size_t lengthRx = 0;
-                byte buffZones[RADIOLIB_SX126X_MAX_PACKET_LENGTH];
-                byte modeObserve = MODE::INCONNU;
-
-                if(! getEcrasement()) {
-                    delay(300);
-
-                    err = radio().receiveExpected(
-                        ID_CHAUDIERE,
-                        this->getId(),
-                        header->idAssociation, 
-                        header->idMessage,
-                        header->idReception|0x80,
-                        header->type,
-                        (byte*) buffZones,
-                        lengthRx,
-                        15, true
-                    );
-                    
-                    if(err != RADIOLIB_ERR_NONE) {
-                        return false;
-                    }
-
-                    readBuffer = ReadBuffer(buffZones, lengthRx);
-
-                    struct donneesZones_t {
-                        FrisquetRadio::RadioTrameHeader header;
-                        uint8_t longueur;
-                        temperature16 temperatureExterieure;
-                        byte i1[2];
-                        uint8_t date[6];  // format reçu "YY MM DD hh mm ss"
-                        byte etatChaudiere; // mode chaudière à valider
-                        uint8_t jourSemaine; // format wday
-                        temperature16 temperatureAmbianteZ1;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
-                        temperature16 temperatureConsigneZ1;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
-                        byte i2 = 0x00;
-                        uint8_t modeZ1 = 0x00;                       // Options A02F : Auto 0x20, Confort 0x01, Boost 0x40
-                        byte i3[4] = {0x00, 0xC6, 0x00, 0xC6};
-                        temperature16 temperatureAmbianteZ2;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
-                        temperature16 temperatureConsigneZ2;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
-                        byte i4 = 0x00;
-                        uint8_t modeZ2 = 0x00;                       // Même format A02F pour la zone 2
-                        byte i5[4] = {0x00, 0x00, 0x00, 0x00};
-                        temperature16 temperatureAmbianteZ3;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
-                        temperature16 temperatureConsigneZ3;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
-                        byte i6 = 0x00;
-                        uint8_t modeZ3 = 0x00;                       // Même format A02F pour la zone 3
-                        byte i7[4] = {0x00, 0x00, 0x00, 0x00};
-                    }* donneesZones = (donneesZones_t*)readBuffer.getBytes(sizeof(donneesZones_t));
-
-                    if(lengthRx < sizeof(donneesZones_t)) {
-                        return false;
-                    }
-
-                    // Ces octets utilisent le format A02F (ex. 0x25 = Auto
-                    // Confort), pas l'énumération Zone::MODE_ZONE d'A154.
-                    switch(getNumeroZone()) {
-                        case 1: modeObserve = donneesZones->modeZ1; break;
-                        case 2: modeObserve = donneesZones->modeZ2; break;
-                        case 3: modeObserve = donneesZones->modeZ3; break;
-                    }
-
-                    setEtatChaudiere(donneesZones->etatChaudiere);
-                    Date date = donneesZones->date;
-                    setDate(date);
-                }
-
-                setIdAssociation(header->idAssociation);
-                setIdMessage(header->idMessage);
-                _zone.setTemperatureAmbiante(donneesSatellite->temperatureAmbiante.toFloat());
-                
-                if(! getEcrasement()) {
-                    const auto modeDemande = _zone.getMode();
-                    const byte optionsDemandees = _zone.getModeOptions();
-                    const bool commandeConnectEnAttente = _zone.getSource() == Zone::SOURCE::CONNECT
-                        && _zone.getLastChange() > _zone.getLastEnvoi();
-                    // La réponse chaudière confirme aussi une zone Connect,
-                    // sans attendre une nouvelle écriture de configuration A154.
-                    const byte modeConfirme = _zone.getSource() == Zone::SOURCE::CONNECT
-                        ? modeObserve : donneesSatellite->mode;
-                    if(setModeFromRaw(modeConfirme)) {
-                        _zone.confirmerMode();
-                    }
-                    if(commandeConnectEnAttente) {
-                        _zone.setMode(modeDemande);
-                        _zone.setModeOptions(optionsDemandees);
-                    }
-                    _zone.setTemperatureConsigne(donneesSatellite->temperatureConsigne.toFloat());
-                    saveConfig();
-                    _zone.saveConfig();
-                    publishMqtt();
-                    _zone.publishMqtt();
+                if (!getEcrasement()) {
+                    auto expected = *header;
+                    expected.idExpediteur = header->idDestinataire;
+                    expected.idDestinataire = getId();
+                    expected.idReception |= 0x80;
+                    if (!radio().beginObservation(getId(), expected)) return false;
+                    memcpy(_observationPacket, donnees, sizeof(_observationPacket));
+                    _observationPending = true;
                     return true;
                 }
-
-                if(getMode() == MODE::INCONNU) {
-                    setModeFromRaw(donneesSatellite->mode);
-                }
-                if(isnan(_zone.getTemperatureConsigne())) {
-                    _zone.setTemperatureConsigne(donneesSatellite->temperatureConsigne.toFloat());
-                }
-
-                info("[SATELLITE Z%d] Écrasement de données.", getNumeroZone());
-
-                incrementIdMessage(3);
-
-                if(!this->envoyerConsigne()) {
-                    error("[SATELLITE Z%d] Échec de l'écrasement.", getNumeroZone());
-                } else {
-                    info("[SATELLITE Z%d] Écrasement réussie.", getNumeroZone());
-                }
-
-                saveConfig();
-                _zone.saveConfig();
-                publishMqtt();
-                _zone.publishMqtt();
-                return true;
+                return applyObservation(donnees, nullptr, 0);
             }
         }
     } else {
@@ -614,6 +538,135 @@ bool Satellite::onReceive(byte* donnees, size_t length) {
     }
 
     return false;
+}
+
+void Satellite::pollObservation() {
+    if (!_observationPending) return;
+    if (!radio().ownsObservation(getId())) {
+        _observationPending = false; // Annulée par OTA/configuration/écrasement.
+        return;
+    }
+    if (!radio().observationReady(getId())) return;
+    byte reply[RADIOLIB_SX126X_MAX_PACKET_LENGTH];
+    size_t length = sizeof(reply);
+    const int16_t result = radio().takeObservation(getId(), reply, length);
+    _observationPending = false;
+    if (result == RADIOLIB_ERR_NONE) applyObservation(_observationPacket, reply, length);
+}
+
+bool Satellite::applyObservation(byte* request, byte* buffZones, size_t lengthRx) {
+    ReadBuffer readBuffer(request, sizeof(_observationPacket));
+    auto* header = (FrisquetRadio::RadioTrameHeader*)readBuffer.getBytes(sizeof(FrisquetRadio::RadioTrameHeader));
+    FrisquetRadio::RadioTrameInit requete;
+    readBuffer.getBytes((byte*)&requete, sizeof(requete));
+    struct donneesSatellite_t {
+        temperature16 temperatureAmbiante;
+        temperature16 temperatureConsigne;
+        uint8_t i1 = 0x00;
+        uint8_t mode = 0x00; // 0x01 Confort, 0x02 Reduit, etc.
+        uint8_t i2[2] = {0};
+    }* donneesSatellite = (donneesSatellite_t*) readBuffer.getBytes(sizeof(*donneesSatellite));
+
+    byte modeObserve = MODE::INCONNU;
+    if(! getEcrasement()) {
+        if (!buffZones || lengthRx < sizeof(*header) + 1 || buffZones[2] != header->idAssociation
+            || buffZones[sizeof(*header)] != lengthRx - sizeof(*header) - 1
+            || buffZones[sizeof(*header)] != 2U * requete.tailleMemoireLecture.toUInt16()) return false;
+        readBuffer = ReadBuffer(buffZones, lengthRx);
+
+        struct donneesZones_t {
+            FrisquetRadio::RadioTrameHeader header;
+            uint8_t longueur;
+            temperature16 temperatureExterieure;
+            byte i1[2];
+            uint8_t date[6];  // format reçu "YY MM DD hh mm ss"
+            byte etatChaudiere; // mode chaudière à valider
+            uint8_t jourSemaine; // format wday
+            temperature16 temperatureAmbianteZ1;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
+            temperature16 temperatureConsigneZ1;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
+            byte i2 = 0x00;
+            uint8_t modeZ1 = 0x00;                       // Options A02F : Auto 0x20, Confort 0x01, Boost 0x40
+            byte i3[4] = {0x00, 0xC6, 0x00, 0xC6};
+            temperature16 temperatureAmbianteZ2;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
+            temperature16 temperatureConsigneZ2;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
+            byte i4 = 0x00;
+            uint8_t modeZ2 = 0x00;                       // Même format A02F pour la zone 2
+            byte i5[4] = {0x00, 0x00, 0x00, 0x00};
+            temperature16 temperatureAmbianteZ3;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
+            temperature16 temperatureConsigneZ3;    // Début 5°C -> 0 = 50 = 5°C - MAX 30°C
+            byte i6 = 0x00;
+            uint8_t modeZ3 = 0x00;                       // Même format A02F pour la zone 3
+            byte i7[4] = {0x00, 0x00, 0x00, 0x00};
+        }* donneesZones = (donneesZones_t*)readBuffer.getBytes(sizeof(donneesZones_t));
+
+        const bool blocZones = requete.adresseMemoireLecture.toUInt16() == 0xA029
+            && requete.tailleMemoireLecture.toUInt16() == 0x0015
+            && lengthRx >= sizeof(donneesZones_t);
+        const bool lectureUnMot = requete.tailleMemoireLecture.toUInt16() == 1
+            && lengthRx == sizeof(*header) + 1 + 2;
+        if (!blocZones && !lectureUnMot) return false;
+
+        confirmerChaudiere(header->idDestinataire);
+
+        // Les anciens satellites lisent un seul mot (ex. A033) et reçoivent
+        // neuf octets. Ambiance, consigne et mode restent dans leur requête ;
+        // seule la réponse A029 complète fournit les informations chaudière.
+        if (blocZones) {
+            // Format A02F (ex. 0x25 = Auto Confort), distinct d'A154.
+            switch(getNumeroZone()) {
+                case 1: modeObserve = donneesZones->modeZ1; break;
+                case 2: modeObserve = donneesZones->modeZ2; break;
+                case 3: modeObserve = donneesZones->modeZ3; break;
+            }
+
+            setEtatChaudiere(donneesZones->etatChaudiere);
+            setDateRecue(donneesZones->date);
+        }
+    }
+
+    setIdAssociation(header->idAssociation);
+    setIdMessage(header->idMessage);
+    _zone.setTemperatureAmbiante(donneesSatellite->temperatureAmbiante.toFloat());
+
+    if(! getEcrasement()) {
+        // La réponse chaudière confirme aussi une zone Connect,
+        // sans attendre une nouvelle écriture de configuration A154.
+        const byte modeConfirme = _zone.getSource() == Zone::SOURCE::CONNECT
+            ? modeObserve : donneesSatellite->mode;
+        if(setModeFromRaw(modeConfirme)) {
+            _zone.confirmerMode();
+        }
+        // La consigne observée et les réglages demandés au Connect sont conservés séparément.
+        _zone.setTemperatureConsigne(donneesSatellite->temperatureConsigne.toFloat());
+        saveConfig();
+        _zone.saveConfig();
+        publishMqtt();
+        _zone.publishMqtt();
+        return true;
+    }
+
+    if(getMode() == MODE::INCONNU) {
+        setModeFromRaw(donneesSatellite->mode);
+    }
+    if(isnan(_zone.getTemperatureConsigne())) {
+        _zone.setTemperatureConsigne(donneesSatellite->temperatureConsigne.toFloat());
+    }
+
+    info("[SATELLITE Z%d] Écrasement de données.", getNumeroZone());
+
+    incrementIdMessage(3);
+
+    if(!this->envoyerConsigne()) {
+        error("[SATELLITE Z%d] Échec de l'écrasement.", getNumeroZone());
+    } else {
+        info("[SATELLITE Z%d] Écrasement réussie.", getNumeroZone());
+    }
+
+    saveConfig();
+    _zone.saveConfig();
+    publishMqtt();
+    _zone.publishMqtt();
+    return true;
 }
 
 String Satellite::getNomMode() {

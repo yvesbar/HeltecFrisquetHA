@@ -16,7 +16,7 @@
     .grid-2,.grid-3{display:grid;gap:15px}.grid-2{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-3{grid-template-columns:repeat(3,minmax(0,1fr))}.field{display:flex;flex-direction:column;gap:6px}.field label{font-size:13px;font-weight:750;color:#354258}.hint{color:var(--muted);font-size:12px}.input-row{display:flex;gap:8px}.input-row input{flex:1}
     input[type=text],input[type=password],input[type=number],select,input[type=file]{width:100%;min-height:43px;padding:9px 11px;border:1px solid #cbd4df;border-radius:11px;background:#fff;color:var(--text);outline:none}input:focus,select:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(7,152,223,.12)}
     .check{display:flex;align-items:center;gap:9px;font-weight:700}.check input{width:18px;height:18px;accent-color:var(--navy)}.panel-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:22px;padding-top:18px;border-top:1px solid var(--border)}
-    .message{display:none;margin-top:14px;padding:11px 13px;border-radius:11px;background:#eaf7f0;color:var(--green);font-weight:650}.message.show{display:block}.message.error{background:#ffebe8;color:#b42318}
+    .message{display:none;margin-top:14px;padding:11px 13px;border-radius:11px;background:#eaf7f0;color:var(--green);font-weight:650}.message.show{display:block}.message.error{background:#ffebe8;color:#b42318}.message a{text-decoration:underline}
     .system-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.system-card{padding:16px;border:1px solid var(--border);border-radius:15px;background:var(--soft)}.system-card span{display:block;color:var(--muted);font-size:12px}.system-card strong{display:block;margin-top:5px;color:var(--navy);font-size:17px;overflow-wrap:anywhere}.tools{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}.tool{padding:14px;border:1px solid var(--border);border-radius:13px;background:#fff;color:var(--navy);font-weight:750}
     footer{text-align:center;padding:20px;color:var(--muted);font-size:12px}
     @media(max-width:760px){.tabs{grid-template-columns:1fr 1fr}.grid-2,.grid-3,.system-grid,.tools{grid-template-columns:1fr}.panel{padding:18px}.page-head{align-items:flex-start;flex-direction:column}}
@@ -24,6 +24,7 @@
   </style>
   <link rel="stylesheet" href="/theme.css">
   <script src="/theme.js"></script>
+  <script src="/session.js"></script>
 </head>
 <body>
   <header class="topbar"><div class="shell topbar-inner"><a href="/"><img class="logo" src="/logo.png" alt="OpenFrisquetVisio"></a><a class="btn" href="/">← <span class="back-label">Tableau de bord</span></a></div></header>
@@ -35,20 +36,31 @@
     <form id="configForm" autocomplete="off">
       <section class="panel active" data-panel="wifi"><h2>Connexion Wi‑Fi</h2><p class="intro">Paramètres d’accès au réseau local de l’ESP32.</p>
         <div class="grid-2"><div class="field"><label for="wifiHostname">Nom d’hôte</label><input id="wifiHostname" type="text" placeholder="openfrisquetvisio"><span class="hint">Nom visible sur le réseau local.</span></div><div class="field"><label for="wifiSsid">Réseau Wi‑Fi</label><input id="wifiSsid" type="text" placeholder="MaBox"><span class="hint">Réseau 2,4 GHz recommandé.</span></div></div>
-        <div class="grid-2" style="margin-top:15px"><div class="field"><label for="wifiPass">Mot de passe</label><div class="input-row"><input id="wifiPass" type="password"><button class="btn small" type="button" data-toggle="#wifiPass">Afficher</button></div></div></div>
+        <div class="grid-2" style="margin-top:15px"><div class="field"><label for="wifiPass">Mot de passe</label><div class="input-row"><input id="wifiPass" type="password" autocomplete="new-password"><button class="btn small" type="button" data-toggle="#wifiPass">Afficher</button></div><label class="check" id="wifiPassClearField" hidden><input id="wifiPassClear" type="checkbox">Effacer le mot de passe enregistré</label></div></div>
         <div class="subsection"><label class="check"><input id="wifiStatic" type="checkbox">Utiliser une adresse IP statique</label><div id="staticFields" style="display:none;margin-top:16px"><div class="grid-3"><div class="field"><label for="wifiIp">Adresse IP</label><input id="wifiIp" type="text" placeholder="192.168.1.50"></div><div class="field"><label for="wifiGw">Passerelle</label><input id="wifiGw" type="text" placeholder="192.168.1.1"></div><div class="field"><label for="wifiMask">Masque</label><input id="wifiMask" type="text" placeholder="255.255.255.0"></div><div class="field"><label for="wifiDns1">DNS principal</label><input id="wifiDns1" type="text" placeholder="1.1.1.1"></div><div class="field"><label for="wifiDns2">DNS secondaire</label><input id="wifiDns2" type="text" placeholder="8.8.8.8"></div></div></div></div>
         <div class="panel-actions"><button class="btn primary" type="submit">Enregistrer et redémarrer</button></div>
       </section>
 
       <section class="panel" data-panel="mqtt"><h2>Connexion MQTT</h2><p class="intro">Connexion à Home Assistant ou à votre broker MQTT.</p>
         <div class="grid-3"><div class="field"><label for="mqttHost">Hôte</label><input id="mqttHost" type="text" placeholder="192.168.1.10"></div><div class="field"><label for="mqttPort">Port</label><input id="mqttPort" type="number" min="1" max="65535" placeholder="1883"></div><div class="field"><label for="mqttClientId">Client ID</label><input id="mqttClientId" type="text" placeholder="OpenFrisquetVisio"></div></div>
-        <div class="grid-3" style="margin-top:15px"><div class="field"><label for="mqttBaseTopic">Topic de base</label><input id="mqttBaseTopic" type="text" placeholder="frisquet"></div><div class="field"><label for="mqttUser">Utilisateur</label><input id="mqttUser" type="text"></div><div class="field"><label for="mqttPass">Mot de passe</label><div class="input-row"><input id="mqttPass" type="password"><button class="btn small" type="button" data-toggle="#mqttPass">Afficher</button></div></div></div>
+        <div class="grid-3" style="margin-top:15px"><div class="field"><label for="mqttBaseTopic">Topic de base</label><input id="mqttBaseTopic" type="text" placeholder="frisquet"></div><div class="field"><label for="mqttUser">Utilisateur</label><input id="mqttUser" type="text"></div><div class="field"><label for="mqttPass">Mot de passe</label><div class="input-row"><input id="mqttPass" type="password" autocomplete="new-password"><button class="btn small" type="button" data-toggle="#mqttPass">Afficher</button></div><label class="check" id="mqttPassClearField" hidden><input id="mqttPassClear" type="checkbox">Effacer le mot de passe enregistré</label></div></div>
         <div class="panel-actions"><button class="btn primary" type="submit">Enregistrer et redémarrer</button></div>
       </section>
 
       <section class="panel" data-panel="boiler"><h2>Configuration chaudière</h2><p class="intro">Modules radio, sonde extérieure et zones de chauffage.</p>
         <div class="field"><label for="networkID">NetworkID</label><div class="input-row"><input id="networkID" type="text" placeholder="AA:BB:CC:DD"><button class="btn small" type="button" id="btnRecupNetworkID">Récupérer</button></div><span class="hint">Identifiant radio au format AA:BB:CC:DD.</span></div>
         <div class="subsection"><h3>Modules principaux</h3><div class="grid-2"><div class="field"><label for="useConnectMode">Frisquet Connect</label><select id="useConnectMode"><option value="0">Désactivé</option><option value="1">Connect virtuel</option><option value="2">Connect physique — écoute passive</option></select><button class="btn small" type="button" id="btnPairConnect" style="display:none">Associer le Connect</button></div><div class="field"><label for="useSondeMode">Sonde extérieure</label><select id="useSondeMode"><option value="0">Désactivée</option><option value="1">Sonde Frisquet existante</option><option value="2">Sonde virtuelle</option><option value="3">Capteur DS18B20</option></select><button class="btn small" type="button" id="btnPairSondeExt" style="display:none">Associer la sonde</button></div></div></div>
+        <div class="subsection" id="weatherSettings" hidden>
+          <label class="check"><input id="useOpenMeteo" type="checkbox"> Utiliser la température extérieure Open-Meteo</label>
+          <div id="weatherFields" hidden>
+            <div class="field"><label for="weatherLocation">Adresse de l’habitation</label><input id="weatherLocation" type="text" maxlength="200" placeholder="Numéro, rue, code postal, ville, pays" autocomplete="street-address"><button class="btn small" type="button" id="btnWeatherSearch">Rechercher l’adresse</button></div>
+            <div class="field" id="weatherResultsField" hidden><label for="weatherResults">Choisir l’adresse trouvée</label><select id="weatherResults"></select></div>
+            <p class="hint" id="weatherSearchStatus" role="status"></p>
+            <div class="grid-2"><div class="field"><label for="weatherLatitude">Latitude</label><input id="weatherLatitude" type="number" min="-90" max="90" step="any"></div><div class="field"><label for="weatherLongitude">Longitude</label><input id="weatherLongitude" type="number" min="-180" max="180" step="any"></div></div>
+            <p class="hint">Sélectionnez une adresse ou renseignez les coordonnées. L’adresse recherchée est transmise à Photon ; les coordonnées sont utilisées par Open-Meteo. Actualisation toutes les 10 minutes, 30 secondes avant l’envoi radio, avec Internet. Sans nouvelle mesure valide pendant une heure, l’envoi est suspendu.</p>
+            <p class="hint">Température météo estimée : <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> (CC BY 4.0). Recherche : <a href="https://photon.komoot.io/" target="_blank" rel="noopener noreferrer">Photon</a> / © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>.</p>
+          </div>
+        </div>
         <div class="subsection"><h3>Zones de chauffage</h3><p class="hint"><a href="/programming">Modifier la programmation hebdomadaire →</a></p><div class="grid-3"><div class="field"><label for="useZoneMode1">Zone 1</label><select id="useZoneMode1"><option value="0">Désactivée</option><option value="1">Satellite physique</option><option value="2">Satellite virtuel</option></select><button class="btn small" type="button" id="btnPairSatZ1" style="display:none">Associer Z1</button></div><div class="field"><label for="useZoneMode2">Zone 2</label><select id="useZoneMode2"><option value="0">Désactivée</option><option value="1">Satellite physique</option><option value="2">Satellite virtuel</option></select><button class="btn small" type="button" id="btnPairSatZ2" style="display:none">Associer Z2</button></div><div class="field"><label for="useZoneMode3">Zone 3</label><select id="useZoneMode3"><option value="0">Désactivée</option><option value="1">Satellite physique</option><option value="2">Satellite virtuel</option></select><button class="btn small" type="button" id="btnPairSatZ3" style="display:none">Associer Z3</button></div></div></div>
         <div class="panel-actions"><button class="btn primary" type="submit">Enregistrer et redémarrer</button></div>
       </section>
@@ -59,6 +71,16 @@
           <div class="field"><label for="portalTheme">Style du portail</label><select id="portalTheme" aria-describedby="portalThemeHelp portalThemeStatus"><option value="light">Clair</option><option value="dark">Sombre</option><option value="auto">Auto (selon l’heure)</option></select>
           <span class="hint" id="portalThemeHelp">Auto : clair de 7 h à 20 h, sombre le reste du temps, selon l’heure locale de ce navigateur. Le choix est appliqué immédiatement et mémorisé sur ce navigateur, sans redémarrage.</span>
           <span class="hint" id="portalThemeStatus" role="status"></span></div>
+        </div>
+        <div class="subsection" id="displaySettings" hidden><h3>Écran Heltec V3</h3>
+          <label class="check"><input id="displayEnabled" type="checkbox" disabled>Activer l’écran et le bouton PRG</label>
+          <div class="grid-2" style="margin-top:14px">
+            <div class="field"><label for="displayBrightness">Luminosité (1 à 255)</label><input id="displayBrightness" type="number" min="1" max="255" value="96" disabled></div>
+            <div class="field"><label for="displayTimeout">Extinction après inactivité (secondes)</label><input id="displayTimeout" type="number" min="0" max="3600" value="60" disabled><span class="hint">0 : écran toujours allumé. La passerelle reste active lorsque l’écran est éteint.</span></div>
+          </div>
+          <p><label class="check"><input id="displayFlip" type="checkbox" disabled>Retourner l’affichage à 180°</label></p>
+          <label class="check"><input id="displayAutoCycle" type="checkbox" disabled>Faire défiler les pages toutes les 8 secondes au démarrage</label>
+          <p class="hint">Écran absent : désactivation automatique. PRG : réveiller ou page suivante ; double appui : accueil ; appui long (2 s) : basculer le défilement. RST redémarre la carte. Les réglages sont appliqués après enregistrement et redémarrage.</p>
         </div>
         <div class="subsection"><h3>Accès au portail</h3>
           <p class="hint">Laissez les deux champs vides pour conserver le mot de passe actuel.</p>
@@ -82,18 +104,92 @@
         <div class="panel-actions"><button class="btn danger" type="button" id="btnReboot">↻ Redémarrer l’appareil</button></div>
       </section>
       <div class="message" id="message"></div>
+      <div id="sessionNotice" class="message show error" role="alert" hidden>Session expirée. Vos modifications sont conservées : <a href="/login" target="_blank">reconnectez-vous dans un nouvel onglet</a>, puis revenez les enregistrer.</div>
     </form>
   </main>
-  <footer>OpenFrisquetVisio · version {{OPENFRISQUETVISIO_VERSION}}</footer>
+  <footer>
+    <div>OpenFrisquetVisio · version {{OPENFRISQUETVISIO_VERSION}}</div>
+    <a href="https://www.buymeacoffee.com/freedomnx" target="_blank" rel="noopener noreferrer"><img src="https://img.buymeacoffee.com/button-api/?text=Soutenir%20le%20projet&amp;emoji=&amp;slug=freedomnx&amp;button_colour=FFDD00&amp;font_colour=000000&amp;font_family=Cookie&amp;outline_colour=000000&amp;coffee_colour=ffffff" alt="Soutenir le projet sur Buy Me a Coffee" height="50" /></a>
+  </footer>
 
   <script>
     const $=selector=>document.querySelector(selector);
-    const fieldIds=["wifiHostname","wifiSsid","wifiPass","wifiStatic","wifiIp","wifiGw","wifiMask","wifiDns1","wifiDns2","mqttHost","mqttPort","mqttUser","mqttPass","mqttClientId","mqttBaseTopic","networkID","developerMode","radioRxBandwidth","radioLnaBypass"];
+    const fieldIds=["wifiHostname","wifiSsid","wifiStatic","wifiIp","wifiGw","wifiMask","wifiDns1","wifiDns2","mqttHost","mqttPort","mqttUser","mqttClientId","mqttBaseTopic","networkID","developerMode","radioRxBandwidth","radioLnaBypass"];
+    let configEdited=false;
     function showMessage(text,error=false,target="#message"){const box=$(target);if(!box)return;box.textContent=text;box.className="message show"+(error?" error":"")}
+    function sessionRestored(){if($('#sessionNotice').hidden)return;$('#sessionNotice').hidden=true;showMessage('Connexion rétablie. Vous pouvez enregistrer vos modifications.')}
     function openTab(name){document.querySelectorAll(".tab").forEach(tab=>tab.classList.toggle("active",tab.dataset.tab===name));document.querySelectorAll(".panel").forEach(panel=>panel.classList.toggle("active",panel.dataset.panel===name));history.replaceState(null,"","#"+name);if(name==="system")loadStatus()}
     function updateStatic(){const enabled=$("#wifiStatic").checked;$("#staticFields").style.display=enabled?"block":"none";["wifiIp","wifiGw","wifiMask","wifiDns1","wifiDns2"].forEach(id=>$("#"+id).disabled=!enabled)}
-    function updatePairButtons(){const connect=$("#useConnectMode").value,probe=$("#useSondeMode").value;$("#btnPairConnect").style.display=connect==="1"?"inline-flex":"none";$("#btnPairSondeExt").style.display=probe==="2"?"inline-flex":"none";[1,2,3].forEach(zone=>$("#btnPairSatZ"+zone).style.display=$("#useZoneMode"+zone).value==="2"?"inline-flex":"none")}
-    async function loadConfig(){try{const response=await fetch("/api/config",{cache:"no-store"});const data=await response.json();const radioEnabled=data.developerMode===true;const bandwidth=$("#radioRxBandwidth");bandwidth.disabled=!radioEnabled;if(radioEnabled){const defaultBandwidth=Number(data.radioDefaultRxBandwidth||234.3);$("#radioDefaultRxBandwidth").textContent=defaultBandwidth.toFixed(1).replace(".",",");bandwidth.replaceChildren();(data.radioRxBandwidths||[234.3]).forEach(value=>{const option=document.createElement("option");option.value=String(value);option.textContent=Number(value).toFixed(1).replace(".",",")+" kHz"+(Number(value)===defaultBandwidth?" (par défaut)":"");bandwidth.appendChild(option)})}const bypassEnabled=radioEnabled&&data.radioBypassSupported===true;$("#radioBypassField").hidden=!bypassEnabled;$("#radioLnaBypass").disabled=!bypassEnabled;fieldIds.forEach(id=>{const el=$("#"+id);if(!el||data[id]===undefined)return;el.type==="checkbox"?el.checked=!!data[id]:el.value=data[id]});$("#useConnectMode").value=!data.useConnect?"0":(data.useConnectPassive?"2":"1");$("#useSondeMode").value=!data.useSondeExt?"0":(data.useDS18B20?"3":"2");[1,2,3].forEach(zone=>{$("#useZoneMode"+zone).value=!data["useZone"+zone]?"0":(data["useSatelliteVirtualZ"+zone]?"2":"1")});document.querySelectorAll("[data-developer-only]").forEach(element=>element.hidden=data.developerMode!==true);updateStatic();updatePairButtons()}catch(error){showMessage("Impossible de charger la configuration.",true)}}
+    function updatePairButtons(){updateWeatherSettings();const connect=$("#useConnectMode").value,probe=$("#useSondeMode").value;$("#btnPairConnect").style.display=connect==="1"?"inline-flex":"none";$("#btnPairSondeExt").style.display=probe==="2"||probe==="3"?"inline-flex":"none";[1,2,3].forEach(zone=>$("#btnPairSatZ"+zone).style.display=$("#useZoneMode"+zone).value==="2"?"inline-flex":"none")}
+    function updateWeatherSettings(){
+      const virtual=$("#useSondeMode").value==="2";
+      $("#weatherSettings").hidden=!virtual;
+      $("#useOpenMeteo").disabled=!virtual;
+      const enabled=virtual&&$("#useOpenMeteo").checked;
+      $("#weatherFields").hidden=!enabled;
+      ["weatherLocation","weatherLatitude","weatherLongitude","btnWeatherSearch","weatherResults"].forEach(id=>$("#"+id).disabled=!enabled);
+    }
+    function loadWeatherSettings(data){
+      $("#useOpenMeteo").checked=data.useOpenMeteo===true;
+      ["weatherLatitude","weatherLongitude","weatherLocation"].forEach(id=>$("#"+id).value=data[id]??"");
+    }
+    function appendWeatherSettings(data){
+      const enabled=$("#useSondeMode").value==="2"&&$("#useOpenMeteo").checked;
+      data.append("useOpenMeteo",String(enabled));
+      if(!enabled)return;
+      const lat=$("#weatherLatitude").value.trim(),lon=$("#weatherLongitude").value.trim();
+      const decimal=/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+      if(!decimal.test(lat)||!decimal.test(lon)||!Number.isFinite(Number(lat))||!Number.isFinite(Number(lon))||Math.abs(Number(lat))>90||Math.abs(Number(lon))>180)
+        throw new Error("Open-Meteo : sélectionnez une adresse ou renseignez des coordonnées valides.");
+      const location=$("#weatherLocation").value.trim();
+      if(new TextEncoder().encode(location).length>200)throw new Error("L’adresse est trop longue (200 octets maximum).");
+      data.append("weatherLatitude",Number(lat).toFixed(6));data.append("weatherLongitude",Number(lon).toFixed(6));data.append("weatherLocation",location);
+    }
+    let weatherSearchController=null,weatherMatches=[];
+    function invalidateWeatherSearch(){
+      weatherSearchController?.abort();weatherSearchController=null;weatherMatches=[];
+      $("#weatherResultsField").hidden=true;$("#weatherSearchStatus").textContent="";
+    }
+    function selectWeatherAddress(){
+      if($("#weatherResults").value==="")return;
+      const feature=weatherMatches[Number($("#weatherResults").value)];
+      const coordinates=feature?.geometry?.coordinates;
+      if(!coordinates||coordinates.length<2||!coordinates.slice(0,2).every(v=>typeof v==="number"&&Number.isFinite(v))||Math.abs(coordinates[0])>180||Math.abs(coordinates[1])>90)return;
+      $("#weatherLongitude").value=coordinates[0].toFixed(6);$("#weatherLatitude").value=coordinates[1].toFixed(6);
+      $("#weatherLocation").value=$("#weatherResults").selectedOptions[0].textContent;
+      configEdited=true;
+    }
+    async function searchWeatherAddress(){
+      invalidateWeatherSearch();
+      const query=$("#weatherLocation").value.trim();
+      if(query.length<3){$("#weatherSearchStatus").textContent="Saisissez une adresse plus complète.";return;}
+      const controller=new AbortController();weatherSearchController=controller;
+      const deadline=setTimeout(()=>controller.abort(),10000);
+      $("#weatherSearchStatus").textContent="Recherche de l’adresse…";
+      try{
+        const response=await fetch("https://photon.komoot.io/api/?q="+encodeURIComponent(query)+"&limit=5&lang=fr",{signal:controller.signal,credentials:"omit",referrerPolicy:"no-referrer"});
+        if(!response.ok)throw new Error();
+        const data=await response.json();
+        if(weatherSearchController!==controller)return;
+        weatherMatches=(Array.isArray(data.features)?data.features:[]).filter(f=>f.geometry?.type==="Point"&&Array.isArray(f.geometry.coordinates)&&f.geometry.coordinates.length>=2&&f.geometry.coordinates.slice(0,2).every(v=>typeof v==="number"&&Number.isFinite(v))&&Math.abs(f.geometry.coordinates[0])<=180&&Math.abs(f.geometry.coordinates[1])<=90);
+        const results=$("#weatherResults");results.replaceChildren();
+        const placeholder=document.createElement("option");placeholder.value="";placeholder.textContent="Sélectionnez votre adresse";results.appendChild(placeholder);
+        weatherMatches.forEach((f,i)=>{const p=f.properties??{},option=document.createElement("option");option.value=String(i);option.textContent=[p.housenumber,p.street,p.name,p.postcode,p.city??p.town??p.village,p.state,p.country].filter(Boolean).join(" ");results.appendChild(option)});
+        $("#weatherResultsField").hidden=!weatherMatches.length;
+        $("#weatherSearchStatus").textContent=weatherMatches.length?"Sélectionnez l’adresse correspondant à votre habitation.":"Aucune adresse trouvée. Précisez la ville et le pays, ou saisissez les coordonnées.";
+      }catch{if(weatherSearchController===controller)$("#weatherSearchStatus").textContent="Recherche indisponible. Réessayez ou saisissez les coordonnées.";}
+      finally{clearTimeout(deadline);if(weatherSearchController===controller)weatherSearchController=null;}
+    }
+    const displayFieldIds=["displayEnabled","displayBrightness","displayTimeout","displayFlip","displayAutoCycle"];
+    function loadDisplaySettings(data){
+      const supported=data.displaySupported===true;
+      $("#displaySettings").hidden=!supported;
+      displayFieldIds.forEach(id=>{const el=$("#"+id);el.disabled=!supported;if(data[id]!==undefined){if(el.type==="checkbox")el.checked=data[id]===true;else el.value=data[id]}});
+    }
+    function appendDisplaySettings(data){
+      displayFieldIds.forEach(id=>{const el=$("#"+id);if(!el.disabled)data.append(id,el.type==="checkbox"?String(el.checked):el.value)});
+    }
+    async function loadConfig(){try{const response=await fetch("/api/config",{cache:"no-store"});if(!response.ok)throw new Error("Chargement refusé");const data=await response.json();loadDisplaySettings(data);loadWeatherSettings(data);const radioEnabled=data.developerMode===true;const bandwidth=$("#radioRxBandwidth");bandwidth.disabled=!radioEnabled;if(radioEnabled){const defaultBandwidth=Number(data.radioDefaultRxBandwidth||234.3);$("#radioDefaultRxBandwidth").textContent=defaultBandwidth.toFixed(1).replace(".",",");bandwidth.replaceChildren();(data.radioRxBandwidths||[234.3]).forEach(value=>{const option=document.createElement("option");option.value=String(value);option.textContent=Number(value).toFixed(1).replace(".",",")+" kHz"+(Number(value)===defaultBandwidth?" (par défaut)":"");bandwidth.appendChild(option)})}const bypassEnabled=radioEnabled&&data.radioBypassSupported===true;$("#radioBypassField").hidden=!bypassEnabled;$("#radioLnaBypass").disabled=!bypassEnabled;fieldIds.forEach(id=>{const el=$("#"+id);if(!el||data[id]===undefined)return;el.type==="checkbox"?el.checked=!!data[id]:el.value=data[id]});showNetworkSecrets(data);$("#useConnectMode").value=!data.useConnect?"0":(data.useConnectPassive?"2":"1");$("#useSondeMode").value=!data.useSondeExt?(data.useSondeExistante?"1":"0"):(data.useDS18B20?"3":"2");[1,2,3].forEach(zone=>{$("#useZoneMode"+zone).value=!data["useZone"+zone]?"0":(data["useSatelliteVirtualZ"+zone]?"2":"1")});document.querySelectorAll("[data-developer-only]").forEach(element=>element.hidden=data.developerMode!==true);updateStatic();updatePairButtons()}catch(error){showMessage("Impossible de charger la configuration.",true)}}
     function appendPortalPassword(data){
       const password=$("#portalPassword").value,confirmation=$("#portalPasswordConfirm").value;
       if(!password&&!confirmation)return false;
@@ -102,17 +198,36 @@
       data.append("portalPassword",password);data.append("portalPasswordConfirm",confirmation);
       return true;
     }
+    // Les mots de passe Wi-Fi et MQTT ne sont jamais relus : le champ reste vide
+    // et indique seulement si un mot de passe est enregistré.
+    const networkSecrets=["wifiPass","mqttPass"];
+    function showNetworkSecrets(data){
+      networkSecrets.forEach(id=>{const configured=data[id+"Configured"]===true;$("#"+id).value="";$("#"+id).placeholder=configured?"Enregistré : laisser vide pour le conserver":"";$("#"+id+"Clear").checked=false;$("#"+id+"ClearField").hidden=!configured});
+    }
+    // Vide : conserver le mot de passe enregistré ; l'effacement est explicite.
+    function appendNetworkSecrets(data){
+      networkSecrets.forEach(id=>{const value=$("#"+id).value;if(value)data.append(id,value);else if($("#"+id+"Clear").checked)data.append(id+"Clear","true")});
+    }
     // Le parseur multipart du WebServer ESP32 est limité à 32 champs.
     // Les paramètres peuvent dépasser cette limite avec IP fixe et nouveau mot de passe.
-    async function saveConfig(event){event.preventDefault();const data=new URLSearchParams();let passwordChanged;try{passwordChanged=appendPortalPassword(data)}catch(error){showMessage(error.message,true);openTab("system");return}fieldIds.forEach(id=>{const el=$("#"+id);if(!el||el.disabled)return;data.append(id,el.type==="checkbox"?(el.checked?"true":"false"):el.value)});const connect=$("#useConnectMode").value,probe=$("#useSondeMode").value;data.append("useConnect",connect!=="0"?"true":"false");data.append("useConnectPassive",connect==="2"?"true":"false");data.append("useSondeExt",probe==="2"||probe==="3"?"true":"false");data.append("useDS18B20",probe==="3"?"true":"false");[1,2,3].forEach(zone=>{const mode=$("#useZoneMode"+zone).value;data.append("useZone"+zone,mode!=="0"?"true":"false");data.append("useSatelliteZ"+zone,mode!=="0"?"true":"false");data.append("useSatelliteVirtualZ"+zone,mode==="2"?"true":"false")});try{const response=await fetch("/api/config",{method:"POST",body:data});const json=await response.json();if(!response.ok||!json.ok)throw new Error(json.err||"Erreur inconnue");showMessage(passwordChanged?"Configuration enregistrée. Après le redémarrage, reconnectez-vous avec le nouveau mot de passe.":"Configuration enregistrée. Redémarrage en cours…");setTimeout(()=>location.href="/login",7000)}catch(error){showMessage("Erreur : "+error.message,true)}}
+    async function saveConfig(event){event.preventDefault();const data=new URLSearchParams();let passwordChanged;try{passwordChanged=appendPortalPassword(data);appendWeatherSettings(data)}catch(error){showMessage(error.message,true);openTab("system");return}fieldIds.forEach(id=>{const el=$("#"+id);if(!el||el.disabled)return;data.append(id,el.type==="checkbox"?(el.checked?"true":"false"):el.value)});appendNetworkSecrets(data);appendDisplaySettings(data);const connect=$("#useConnectMode").value,probe=$("#useSondeMode").value;data.append("useConnect",connect!=="0"?"true":"false");data.append("useConnectPassive",connect==="2"?"true":"false");data.append("useSondeExt",probe==="2"||probe==="3"?"true":"false");data.append("useDS18B20",probe==="3"?"true":"false");data.append("useSondeExistante",probe==="1"?"true":"false");[1,2,3].forEach(zone=>{const mode=$("#useZoneMode"+zone).value;data.append("useZone"+zone,mode!=="0"?"true":"false");data.append("useSatelliteZ"+zone,mode!=="0"?"true":"false");data.append("useSatelliteVirtualZ"+zone,mode==="2"?"true":"false")});try{configEdited=true;const response=await fetch("/api/config",{method:"POST",body:data});const json=await response.json();if(!response.ok||!json.ok)throw new Error(json.err||"Erreur inconnue");configEdited=false;sessionRestored();showMessage(passwordChanged?"Configuration enregistrée. Après le redémarrage, reconnectez-vous avec le nouveau mot de passe.":"Configuration enregistrée. Redémarrage en cours…");setTimeout(()=>location.href="/login",7000)}catch(error){showMessage("Erreur : "+error.message,true)}}
     async function action(url,pending){showMessage(pending);try{const response=await fetch(url,{method:"POST"});const json=await response.json();if(!response.ok||!json.ok)throw new Error(json.err||"Erreur inconnue");showMessage(json.msg||"Action lancée.")}catch(error){showMessage("Erreur : "+error.message,true)}}
-    async function recoverNetworkId(){showMessage("Récupération du NetworkID…");try{const response=await fetch("/api/network-id/recup",{method:"POST"});const json=await response.json();if(!json.ok)throw new Error(json.err||"Erreur inconnue");if(json.networkID)$("#networkID").value=json.networkID;showMessage(json.msg||"NetworkID récupéré.")}catch(error){showMessage("Erreur : "+error.message,true)}}
+    async function recoverNetworkId(){showMessage("Récupération du NetworkID…");try{const response=await fetch("/api/network-id/recup",{method:"POST"});const json=await response.json();if(!json.ok)throw new Error(json.err||"Erreur inconnue");if(json.networkID){$("#networkID").value=json.networkID;configEdited=true;}showMessage(json.msg||"NetworkID récupéré.")}catch(error){showMessage("Erreur : "+error.message,true)}}
     function uptime(seconds){const total=Number(seconds||0),days=Math.floor(total/86400),hours=Math.floor(total%86400/3600),minutes=Math.floor(total%3600/60);return(days?days+" j ":"")+hours+" h "+minutes+" min"}
-    async function loadStatus(){try{const response=await fetch("/api/status",{cache:"no-store"});const data=await response.json();$("#systemIp").textContent=data.ip||"Non connecté";$("#systemUptime").textContent=uptime(data.uptimeSec);$("#systemHeap").textContent=Math.round((data.freeHeap||0)/1024)+" Ko";$("#systemRssi").textContent=data.staConnected?data.rssi+" dBm":"Non connecté";$("#systemReset").textContent=data.resetReason||"Inconnu"}catch(error){showMessage("État système indisponible.",true)}}
+    async function loadStatus(){try{const response=await fetch("/api/status",{cache:"no-store"});if(!response.ok)throw new Error("Chargement refusé");const data=await response.json();sessionRestored();$("#systemIp").textContent=data.ip||"Non connecté";$("#systemUptime").textContent=uptime(data.uptimeSec);$("#systemHeap").textContent=Math.round((data.freeHeap||0)/1024)+" Ko";$("#systemRssi").textContent=data.staConnected?data.rssi+" dBm":"Non connecté";$("#systemReset").textContent=data.resetReason||"Inconnu"}catch(error){showMessage("État système indisponible.",true)}}
     async function updateFirmware(){const input=$("#fwFile"),button=$("#fwBtn");if(!input.files.length){showMessage("Sélectionnez un fichier .bin.",true,"#fwMsg");return}const data=new FormData();data.append("update",input.files[0],input.files[0].name);button.disabled=true;showMessage("Mise à jour en cours…",false,"#fwMsg");try{const response=await fetch("/api/update",{method:"POST",body:data});const json=await response.json();if(!response.ok||!json.ok)throw new Error(json.err||"Échec de la mise à jour");showMessage("Mise à jour terminée. Redémarrage…",false,"#fwMsg")}catch(error){showMessage(error.message,true,"#fwMsg")}finally{button.disabled=false}}
     document.querySelectorAll(".tab").forEach(tab=>tab.addEventListener("click",()=>openTab(tab.dataset.tab)));document.querySelectorAll("[data-toggle]").forEach(button=>button.addEventListener("click",()=>{const input=$(button.dataset.toggle);input.type=input.type==="password"?"text":"password";button.textContent=input.type==="password"?"Afficher":"Masquer"}));
     $("#btnLogout").addEventListener("click",async()=>{try{await fetch("/logout",{method:"POST"})}finally{location.href="/login"}});
+    $("#useOpenMeteo").addEventListener("change",updateWeatherSettings);
+    $("#btnWeatherSearch").addEventListener("click",searchWeatherAddress);
+    $("#weatherResults").addEventListener("change",()=>{if($("#weatherResults").value!=="")selectWeatherAddress()});
+    $("#weatherLocation").addEventListener("input",()=>{invalidateWeatherSearch();$("#weatherLatitude").value="";$("#weatherLongitude").value=""});
     $("#wifiStatic").addEventListener("change",updateStatic);["useConnectMode","useSondeMode","useZoneMode1","useZoneMode2","useZoneMode3"].forEach(id=>$("#"+id).addEventListener("change",updatePairButtons));$("#configForm").addEventListener("submit",saveConfig);$("#btnRecupNetworkID").addEventListener("click",recoverNetworkId);$("#btnPairConnect").addEventListener("click",()=>action("/api/connect/pair","Lancement de l’association Connect…"));$("#btnPairSondeExt").addEventListener("click",()=>action("/api/sonde-ext/pair","Lancement de l’association de la sonde…"));[1,2,3].forEach(zone=>$("#btnPairSatZ"+zone).addEventListener("click",()=>action("/api/satellite/z"+zone+"/pair","Association de la zone "+zone+"…")));$("#fwBtn").addEventListener("click",updateFirmware);$("#btnReboot").addEventListener("click",()=>action("/api/reboot","Redémarrage…"));
+    for(const type of ['input','change']) $('#configForm').addEventListener(type,()=>configEdited=true);
+    window.addEventListener('ofv-session-expired',event=>{
+      if(!configEdited) return;
+      event.preventDefault();$('#sessionNotice').hidden=false;
+    });
     const initial=location.hash.slice(1);openTab(["wifi","mqtt","boiler","system"].includes(initial)?initial:"wifi");loadConfig();
   </script>
 </body>

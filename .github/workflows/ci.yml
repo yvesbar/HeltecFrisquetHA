@@ -12,25 +12,33 @@ on:
 permissions:
   contents: read
 
+# Sérialiser main : le prochain historique part de la dernière release publiée.
+# Les événements PR restent indépendants et remplacent leurs anciennes exécutions.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   version:
     name: Version des firmwares
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      - name: Checkout du changelog et de son historique
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Définir une version commune aux quatre cartes
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
-          import os
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
-
-          version = datetime.now(ZoneInfo('Europe/Paris')).strftime('%y.%m.%d.%H%M')
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              print(f'version={version}', file=output)
-          PY
+          created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          python3 tools/changelog.py ci --timestamp "$created_at" >> "$GITHUB_OUTPUT"
 
   tests:
     name: Tests Python et Node
@@ -59,7 +67,7 @@ jobs:
       - name: Tests Node
         run: node --test tests/*.test.mjs
       - name: Tests Python
-        run: for test in tests/test_*.py; do python3 "$test"; done
+        run: for test in tests/test_*.py; do python3 "$test" || exit 1; done
 
   firmware:
     name: Compilation ${{ matrix.board }}
@@ -120,6 +128,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout des notes de la version compilée
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Récupérer les quatre binaires validés
         uses: actions/download-artifact@v8
         with:
@@ -151,26 +163,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           FIRMWARE_VERSION: ${{ needs.version.outputs.version }}
         run: |
-          release_tag="$FIRMWARE_VERSION"
-          latest=false
-          current_main=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')
-          if [ "$current_main" = "$GITHUB_SHA" ]; then
-            latest=true
-          fi
-          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          Version $FIRMWARE_VERSION, compilée depuis main, commit $GITHUB_SHA.
-          Tests Python et Node et compilations des quatre cartes réussis.
-
-          Exécution CI : $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-
-          Télécharger le fichier firmware-<environnement>.bin correspondant à la carte.
-          Ces fichiers sont destinés aux mises à jour applicatives (OTA).
-          Un premier flash USB nécessite aussi le bootloader et la table de partitions ;
-          les fichiers firmware.bin seuls ne les contiennent pas.
-          SHA256SUMS permet de vérifier l'intégrité des quatre binaires.
-          EOF
-          gh release create "$release_tag" firmware/*.bin firmware/SHA256SUMS \
-            --target "$GITHUB_SHA" \
-            --title "$FIRMWARE_VERSION" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" \
-            --latest="$latest"
+          python3 tools/changelog.py publish "$FIRMWARE_VERSION" \
+            --artifacts firmware --output "$RUNNER_TEMP/changelog"

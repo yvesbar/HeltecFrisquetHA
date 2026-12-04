@@ -12,6 +12,9 @@ void App::begin() {
 #endif
 
   initConfig();
+#if defined(OFV_SCREEN_V3)
+  _screen.begin(_frisquetManager, _networkManager);
+#endif
   initNetwork();
   initMqtt();
   initPortal();
@@ -23,6 +26,9 @@ void App::begin() {
 }
 
 void App::loop() {
+#if defined(OFV_SCREEN_V3)
+  _screen.loop();
+#endif
   // boucle des services
   _ota.loop();
   _portal->loop();
@@ -90,5 +96,6 @@ void App::initPortal() {
 }
 
 void App::initOta() {
-  _ota.begin(_networkManager.hostname().c_str(), _cfg.portalPassword().c_str());
+  _ota.begin(_networkManager.hostname().c_str(), _cfg.portalPassword().c_str(),
+             [this](bool updating) { _radio.suspend(FrisquetRadio::Pause::ArduinoOta, updating); });
 }

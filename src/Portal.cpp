@@ -1,4 +1,8 @@
 #include "Portal.h"
+#include "Frisquet/NumberParsing.h"
+#include "Frisquet/HistoriqueVeille.h"
+#include "Frisquet/StockageHistorique.h"
+#include "ProgrammationPortail.h"
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <Update.h>
@@ -37,6 +41,20 @@ static bool parseUint16Hex(const String& input, uint16_t& out) {
   char* end = nullptr;
   unsigned long value = strtoul(s.c_str(), &end, 16);
   if (!end || *end != '\0' || value > 0xFFFFUL) {
+    return false;
+  }
+  out = static_cast<uint16_t>(value);
+  return true;
+}
+
+// Entier décimal dans [minimum, maximum]. Recevoir la String par référence
+// garde `end` valide pendant le contrôle de fin, même pour un argument
+// temporaire comme `_srv.arg(...)`, détruit seulement après l'appel.
+static bool parseDecimalArg(const String& input, unsigned long minimum, unsigned long maximum,
+                            uint16_t& out) {
+  char* end = nullptr;
+  const unsigned long value = strtoul(input.c_str(), &end, 10);
+  if (input.isEmpty() || !end || *end != '\0' || value < minimum || value > maximum) {
     return false;
   }
   out = static_cast<uint16_t>(value);
@@ -90,6 +108,40 @@ static bool isValidIPv4(const String& s) {
     i = j + 1;
   }
   return parts == 4;
+}
+
+// Limites du core Wi-Fi et de MQTT, vérifiées avant l'enregistrement.
+static bool fitsBytes(const String& s, size_t maximum) {
+  return s.length() <= maximum && strlen(s.c_str()) == s.length();
+}
+
+static bool isValidHostname(const String& s) {
+  // Le core copie le hostname dans 32 octets, NUL compris (RFC 1123 : lettres, chiffres, tirets).
+  if (s.isEmpty() || !fitsBytes(s, 31) || s[0] == '-' || s[s.length() - 1] == '-') return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    const char c = s[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) return false;
+  }
+  return true;
+}
+
+static bool isValidWifiPassword(const String& s) {
+  // WPA : phrase de 8 à 63 caractères, ou clé de 64 chiffres hexadécimaux.
+  if (!fitsBytes(s, 64)) return false;
+  if (s.length() < 64) return s.length() >= 8;
+  for (size_t i = 0; i < s.length(); i++) {
+    const char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+  }
+  return true;
+}
+
+static bool isValidMqttBaseTopic(const String& s) {
+  // Les jokers + et # sont interdits dans un topic de publication. Vide : topics à la racine.
+  for (size_t i = 0; i < s.length(); i++) {
+    if (s[i] == '+' || s[i] == '#' || (uint8_t)s[i] < 0x20) return false;
+  }
+  return true;
 }
 
 static const char* resetReasonToString(esp_reset_reason_t reason) {
@@ -282,14 +334,16 @@ void Portal::handleLogout() {
 
 void Portal::onAuthenticated(const char* uri, HTTPMethod method, void (Portal::*handler)(),
                              void (Portal::*uploadHandler)()) {
-  auto authenticatedHandler = [this, handler]() {
+  auto authenticatedHandler = [this, handler, uploadHandler]() {
     if (requireAuthentication()) (this->*handler)();
+    else if (uploadHandler) cancelHttpUpdate();
   };
   if (uploadHandler) {
     _srv.on(uri, method, authenticatedHandler, [this, uploadHandler]() {
       // L'upload est traité AVANT le handler final : vérifier chaque callback
       // avant toute écriture flash. Le handler final refuse la requête non authentifiée.
       if (isAuthenticated()) (this->*uploadHandler)();
+      else cancelHttpUpdate();
     });
   } else {
     _srv.on(uri, method, authenticatedHandler);
@@ -314,9 +368,12 @@ void Portal::begin(bool startApFallbackIfNoWifi) {
   _srv.on("/theme.css", HTTP_GET, [this] {
     sendStaticAsset(WebAssets::THEME_CSS);
   });
+  _srv.on("/commande-zone.js", HTTP_GET, [this] { sendStaticAsset(WebAssets::COMMANDE_ZONE_JS); });
   _srv.on("/theme.js", HTTP_GET, [this] {
     sendStaticAsset(WebAssets::THEME_JS);
   });
+  // Renvoie les pages vers /login quand l’API répond 401. Sans donnée privée.
+  _srv.on("/session.js", HTTP_GET, [this] { sendStaticAsset(WebAssets::SESSION_JS); });
   _srv.on("/login", HTTP_GET, [this] { handleLoginPage(); });
   _srv.on("/login", HTTP_POST, [this] { handleLogin(); });
   onAuthenticated("/logout", HTTP_POST, &Portal::handleLogout);
@@ -326,8 +383,10 @@ void Portal::begin(bool startApFallbackIfNoWifi) {
   onAuthenticated("/logo.png", HTTP_GET, &Portal::handleLogo);
   onAuthenticated("/api/ping", HTTP_GET, &Portal::handlePing);
   onAuthenticated("/api/dashboard", HTTP_GET, &Portal::handleDashboard);
+  onAuthenticated("/api/consommation/quotidienne", HTTP_GET, &Portal::handleHistoriqueVeille);
   onAuthenticated("/programming", HTTP_GET, &Portal::handleProgrammationPage);
   onAuthenticated("/api/programming", HTTP_GET, &Portal::handleGetProgrammation);
+  onAuthenticated("/api/commande/reessayer", HTTP_POST, &Portal::handleReessaiZone);
   onAuthenticated("/api/programming", HTTP_POST, &Portal::handlePostProgrammation);
   onAuthenticated("/api/config", HTTP_GET, &Portal::handleGetConfig);
   onAuthenticated("/api/config", HTTP_POST, &Portal::handlePostConfig);
@@ -368,43 +427,75 @@ void Portal::handleClearLogs() {
   _srv.send(200, "text/plain; charset=utf-8", "OK");
 }
 
+void Portal::cancelHttpUpdate() {
+  if (!_httpUpdateActive) return;
+  Update.abort();
+  _httpUpdateActive = false;
+  if (_lastUpdateError.length() == 0) _lastUpdateError = "Upload interrompu";
+  _frisquetManager.radio().suspend(FrisquetRadio::Pause::HttpOta, false);
+}
+
 void Portal::handleUpdate() {
-  if (_lastUpdateError.length() > 0 || Update.hasError()) {
+  if (!_httpUpdateActive || _lastUpdateError.length() > 0 || Update.hasError()) {
+    cancelHttpUpdate();
     String err = _lastUpdateError.length() > 0 ? _lastUpdateError : "Erreur pendant la mise à jour";
     error("[PORTAIL] OTA HTTP: %s", err.c_str());
     _srv.send(500, "application/json; charset=utf-8", "{\"ok\":false,\"err\":\"Mise à jour échouée\"}");
     return;
   }
 
+  // La requête multipart est entièrement lue : aucun autre fichier ne peut plus
+  // arriver. Update.end() valide l'image et sélectionne la partition de démarrage.
+  if (!Update.end(true)) {
+    _lastUpdateError = "Update.end a échoué";
+    Update.printError(Serial);
+    cancelHttpUpdate();
+    error("[PORTAIL] OTA HTTP: %s", _lastUpdateError.c_str());
+    _srv.send(500, "application/json; charset=utf-8", "{\"ok\":false,\"err\":\"Mise à jour échouée\"}");
+    return;
+  }
+
+  const bool rebootScheduled = scheduleReboot(1500);
+  _httpUpdateActive = false;
+  _frisquetManager.radio().suspend(FrisquetRadio::Pause::HttpOta, false);
+  if (!rebootScheduled) {
+    _srv.send(500, "application/json; charset=utf-8", "{\"ok\":false,\"err\":\"Redémarrage indisponible\"}");
+    return;
+  }
   _srv.send(200, "application/json; charset=utf-8", "{\"ok\":true}");
   info("[PORTAIL] OTA HTTP: OK, redémarrage...");
-  scheduleReboot(1500);
 }
 
 void Portal::handleUpdateUpload() {
   HTTPUpload& upload = _srv.upload();
   if (upload.status == UPLOAD_FILE_START) {
+    if (_httpUpdateActive) {
+      // Second fichier dans la même requête : abandonner sans rien activer.
+      if (_lastUpdateError.length() == 0) _lastUpdateError = "Un seul fichier par mise à jour";
+      Update.abort();
+      return;
+    }
+    _httpUpdateActive = true;
+    _frisquetManager.radio().suspend(FrisquetRadio::Pause::HttpOta, true);
     _lastUpdateError = "";
     info("[PORTAIL] OTA HTTP: début upload (%s, %u bytes)", upload.filename.c_str(), upload.totalSize);
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
       _lastUpdateError = "Update.begin a échoué";
       Update.printError(Serial);
     }
+  } else if (!_httpUpdateActive) {
+    // Une session expirée ne peut pas reprendre un upload déjà annulé.
+    return;
   } else if (upload.status == UPLOAD_FILE_WRITE) {
     if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
       _lastUpdateError = "Update.write a échoué";
       Update.printError(Serial);
     }
   } else if (upload.status == UPLOAD_FILE_END) {
-    if (!Update.end(true)) {
-      _lastUpdateError = "Update.end a échoué";
-      Update.printError(Serial);
-    } else {
-      info("[PORTAIL] OTA HTTP: upload terminé (%u bytes)", upload.totalSize);
-    }
+    // Fin du fichier seulement : la partition est activée par handleUpdate().
+    info("[PORTAIL] OTA HTTP: fichier reçu (%u bytes)", upload.totalSize);
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
-    _lastUpdateError = "Upload interrompu";
-    Update.abort();
+    cancelHttpUpdate();
   }
 }
 
@@ -436,21 +527,7 @@ static String programmationHex(const Zone::Programmation& programmation) {
 }
 
 static String programmationRevision(Zone& zone) {
-  return String(zone.programmationRecue() ? "1" : "0") + programmationHex(zone.getProgrammation());
-}
-
-static String programmationReadOnlyReason(Config& cfg, Connect& connect, Zone& zone, bool enabled) {
-  if(!enabled) return "Cette zone est désactivée.";
-  if(zone.getSource() == Zone::SOURCE::SATELLITE_VIRTUEL) return "";
-  if(!cfg.useConnect()) return "Activez le Connect virtuel pour modifier la programmation.";
-  if(cfg.useConnectPassive()) return "Le Connect est en écoute passive : programmation en lecture seule.";
-  if(zone.getSource() != Zone::SOURCE::CONNECT) return "La modification de programmation nécessite une zone pilotée par le Connect.";
-  if(!connect.estAssocie()) return "Associez le Connect avant de modifier la programmation.";
-  if(zone.getMode() == Zone::MODE_ZONE::INCONNU || isnan(zone.getTemperatureConfort()) ||
-     isnan(zone.getTemperatureReduit()) || isnan(zone.getTemperatureHorsGel())) {
-    return "Les paramètres de la zone doivent être récupérés avant de modifier sa programmation.";
-  }
-  return "";
+  return String(zone.programmeEditeConnu() ? "1" : "0") + programmationHex(zone.programmeEdite());
 }
 
 void Portal::handleGetProgrammation() {
@@ -468,15 +545,31 @@ void Portal::handleGetProgrammation() {
     json += ",\"enabled\":" + String(enabled[i] ? "true" : "false");
     json += ",\"editable\":" + String(reason.isEmpty() ? "true" : "false");
     json += ",\"reason\":\"" + jsonEscape(reason) + "\"";
-    json += ",\"known\":" + String(zone.programmationRecue() ? "true" : "false");
+    json += ",\"known\":" + String(zone.programmeEditeConnu() ? "true" : "false");
+    json += ",\"failed\":" + String(zone.programmationNonConfirmee() ? "true" : "false");
     json += ",\"pending\":" + String(zone.programmationEnvoiEnAttente() ? "true" : "false");
     json += ",\"mode\":\"" + jsonEscape(zone.getNomMode()) + "\"";
-    json += ",\"program\":\"" + programmationHex(zone.getProgrammation()) + "\"";
+    json += ",\"program\":\"" + programmationHex(zone.programmeEdite()) + "\"";
     json += ",\"revision\":\"" + programmationRevision(zone) + "\"}";
   }
   json += "]}";
   _srv.sendHeader("Cache-Control", "no-store");
   _srv.send(200, "application/json; charset=utf-8", json);
+}
+
+void Portal::handleReessaiZone() {
+  const String numero = _srv.arg("zone");
+  auto& connect = _frisquetManager.connect();
+  Zone* zones[] = {&connect.getZone1(), &connect.getZone2(), &connect.getZone3()};
+  if(numero.length() != 1 || numero[0] < '1' || numero[0] > '3') {
+    _srv.send(400, "text/plain", "Zone invalide.");
+    return;
+  }
+  if(!zones[numero[0] - '1']->reessayer()) {
+    _srv.send(409, "text/plain", "Aucune commande à relancer.");
+    return;
+  }
+  _srv.send(200, "text/plain", "Nouvelle tentative en cours.");
 }
 
 void Portal::handlePostProgrammation() {
@@ -508,7 +601,6 @@ void Portal::handlePostProgrammation() {
     return;
   }
   zone.modifierProgrammation(programmation);
-  zone.saveConfig();
   info("[PORTAIL] Programmation de la zone %d enregistrée (%s).", index + 1,
        zone.programmationEnvoiEnAttente() ? "envoi Connect en attente" : "programme local");
   _srv.send(200, "application/json; charset=utf-8", "{\"ok\":true,\"revision\":\"" + programmationRevision(zone)
@@ -546,13 +638,91 @@ void Portal::handlePing() {
   _srv.send(200, "application/json", "{\"ok\":true}");
 }
 
+static String jsonConsommationsMensuelles(const Connect::ConsommationsMensuelles& donnees, bool anneePrecedente = false) {
+  if (!donnees.disponibles) return "null";
+  String json;
+  json.reserve(256);
+  json = "{\"year\":";
+  if (donnees.dateReception) {
+    const time_t date = donnees.dateReception;
+    char texte[20];
+    // L'horloge chaudière est locale : ne pas la présenter comme une date UTC.
+    snprintf(texte, sizeof(texte), "%02d/%02d/%04d %02d:%02d:%02d",
+             day(date), month(date), year(date), hour(date), minute(date), second(date));
+    json += String(year(date) - (anneePrecedente ? 1 : 0)) + ",\"month\":" + String(anneePrecedente ? 12 : month(date)) + ",\"receivedAt\":\"" + String(texte) + "\"";
+  } else {
+    json += "null,\"month\":null,\"receivedAt\":null";
+  }
+  json += ",\"complete\":" + String(anneePrecedente ? "true" : "false");
+  json += ",\"heating\":[";
+  for (uint8_t mois = 0; mois < 12; ++mois) {
+    if (mois) json += ",";
+    json += String(donnees.chauffage[mois]);
+  }
+  json += "],\"hotWater\":[";
+  for (uint8_t mois = 0; mois < 12; ++mois) {
+    if (mois) json += ",";
+    json += String(donnees.ecs[mois]);
+  }
+  return json + "]}";
+}
+
+// Mois civil ISO dans l’API, numéro consécutif dans l’archive.
+static String moisIso(int numero) {
+  if (!numero) return "null";
+  char texte[24];
+  snprintf(texte, sizeof(texte), "\"%04d-%02d\"", numero / 12, numero % 12 + 1);
+  return String(texte);
+}
+
+void Portal::handleHistoriqueVeille() {
+  int selection = 0;
+  if (_srv.hasArg("mois")) {
+    const String iso = _srv.arg("mois");
+    unsigned annee, mois;
+    char fin;
+    if (iso.length() != 7 || iso[4] != '-' || strspn(iso.c_str(), "0123456789") != 4 ||
+        strspn(iso.c_str() + 5, "0123456789") != 2 ||
+        sscanf(iso.c_str(), "%u-%u%c", &annee, &mois, &fin) != 2 ||
+        annee < 1970 || annee > 2099 || mois < 1 || mois > 12) {
+      _srv.send(400, "text/plain; charset=utf-8", "Mois invalide (AAAA-MM).");
+      return;
+    }
+    selection = annee * 12 + mois - 1;
+  }
+  auto& config = _frisquetManager.config();
+  HistoriqueVeille archive;
+  if (!archive.lire(config, selection)) {
+    const char* erreur = erreurStockageHistorique();
+    _srv.send(503, "text/plain; charset=utf-8", erreur ? erreur : "Lecture des fichiers de l’historique impossible.");
+    return;
+  }
+  if (selection && !archive.mois) {
+    _srv.send(404, "text/plain; charset=utf-8", "Mois hors de la période conservée.");
+    return;
+  }
+  const uint32_t fin = archive.dernierJour();
+  String json;
+  json.reserve(640);
+  const String version = networkIdToStr(config.getNetworkID()) + "-" + String(config.boilerId()) + "-" + String(archive.revision);
+  json = "{\"version\":\"" + version + "\",\"firstMonth\":" + moisIso(archive.premierMois) + ",\"lastMonth\":" + moisIso(archive.dernierMois)
+       + ",\"month\":" + moisIso(archive.mois) + ",\"lastDay\":" + String(fin) + ",\"days\":[";
+  for (unsigned j = archive.nbJours; j > 0; --j) {
+    if (j < archive.nbJours) json += ',';
+    const auto& valeurs = archive.jours[j - 1];
+    if (valeurs.disponible()) json += "[" + jsonIntOrNull(valeurs.chauffage) + "," + jsonIntOrNull(valeurs.ecs) + "]";
+    else json += "null";
+  }
+  _srv.send(200, "application/json", json + "]}");
+}
+
 void Portal::handleDashboard() {
   auto& cfg = _frisquetManager.config();
   auto& chaudiere = _frisquetManager.chaudiere();
   auto etat = chaudiere.getEtatChaudiere();
 
   String json;
-  json.reserve(2400);
+  json.reserve(3100);
   json = "{\"ok\":true,";
   json += "\"developerMode\":" + String(cfg.developerMode() ? "true" : "false") + ",";
   json += "\"defaultPortalPassword\":" + String(cfg.portalPassword() == "admin" ? "true" : "false") + ",";
@@ -580,12 +750,16 @@ void Portal::handleDashboard() {
   json += "\"pressure\":" + jsonFloat(chaudiere.getPression(), 2) + ",";
   json += "\"hotWaterPower\":" + jsonFloat(chaudiere.getPuissanceInstantaneeECS()) + ",";
   json += "\"heatingPower\":" + jsonFloat(chaudiere.getPuissanceInstantaneeChauffage()) + ",";
+  json += "\"estimatedConsumptionDay\":" + (chaudiere.getJourConsommation() ? String(chaudiere.getJourConsommation()) : String("null")) + ",";
   json += "\"hotWaterConsumption\":" + jsonIntOrNull(chaudiere.getConsommationECS()) + ",";
-  json += "\"heatingConsumption\":" + jsonIntOrNull(chaudiere.getConsommationChauffage());
+  json += "\"heatingConsumption\":" + jsonIntOrNull(chaudiere.getConsommationChauffage()) + ",";
+  json += "\"monthlyConsumption\":" + jsonConsommationsMensuelles(_frisquetManager.connect().getConsommationsMensuelles());
+  json += ",\"previousYearConsumption\":" + jsonConsommationsMensuelles(_frisquetManager.connect().getConsommationsAnneePrecedente(), true);
   json += "},";
 
   json += "\"outdoorProbe\":{";
   json += "\"enabled\":" + String(cfg.useSondeExterieure() ? "true" : "false") + ",";
+  json += "\"openMeteo\":" + String(cfg.useOpenMeteo() ? "true" : "false") + ",";
   json += "\"temperature\":" + jsonFloat(_frisquetManager.sondeExterieure().getTemperatureExterieure());
   json += "},";
 
@@ -604,6 +778,7 @@ void Portal::handleDashboard() {
     json += "\"ambientTemperature\":" + jsonFloat(zone.getTemperatureAmbiante()) + ",";
     json += "\"setpointTemperature\":" + jsonFloat(zone.getTemperatureConsigne()) + ",";
     json += "\"flowTemperature\":" + jsonFloat(zone.getTemperatureDepart()) + ",";
+    if(zone.getSource() == Zone::CONNECT && zone.pilotageDisponible()) json += "\"commande\":" + zone.suiviJson() + ",";
     json += "\"flowSetpointTemperature\":" + jsonFloat(zone.getTemperatureConsigneDepart());
     json += "}";
   };
@@ -624,6 +799,17 @@ void Portal::handleGetConfig() {
 
   String json = "{";
   json += "\"developerMode\":" + String(_frisquetManager.config().developerMode() ? "true" : "false") + ",";
+#if defined(OFV_SCREEN_V3)
+  const auto& screenCfg = _frisquetManager.config();
+  json += "\"displaySupported\":true,";
+  json += "\"displayEnabled\":" + String(screenCfg.displayEnabled() ? "true" : "false") + ",";
+  json += "\"displayBrightness\":" + String(screenCfg.displayBrightness()) + ",";
+  json += "\"displayTimeout\":" + String(screenCfg.displayTimeout()) + ",";
+  json += "\"displayFlip\":" + String(screenCfg.displayFlip() ? "true" : "false") + ",";
+  json += "\"displayAutoCycle\":" + String(screenCfg.displayAutoCycle() ? "true" : "false") + ",";
+#else
+  json += "\"displaySupported\":false,";
+#endif
   if (_frisquetManager.config().developerMode()) {
     const auto& cfg = _frisquetManager.config();
     json += "\"radioRxBandwidth\":" + String(cfg.radioRxBandwidth(), 1) + ",";
@@ -641,7 +827,8 @@ void Portal::handleGetConfig() {
   }
   json += "\"wifiHostname\":\"" + jsonEscape(String(w.hostname)) + "\",";
   json += "\"wifiSsid\":\"" + jsonEscape(String(w.ssid)) + "\",";
-  json += "\"wifiPass\":\"" + jsonEscape(String(w.password)) + "\",";
+  // Les mots de passe ne sont jamais relus : seulement s'ils sont enregistrés.
+  json += "\"wifiPassConfigured\":" + String(w.password.length() ? "true" : "false") + ",";
   json += "\"wifiStatic\":" + String(w.useStaticIp ? "true" : "false") + ",";
   json += "\"wifiIp\":\"" + jsonEscape(w.localIp.toString()) + "\",";
   json += "\"wifiGw\":\"" + jsonEscape(w.gateway.toString()) + "\",";
@@ -651,7 +838,7 @@ void Portal::handleGetConfig() {
   json += "\"mqttHost\":\"" + jsonEscape(String(m.host)) + "\",";
   json += "\"mqttPort\":" + jsonEscape(String(m.port)) + ",";
   json += "\"mqttUser\":\"" + jsonEscape(String(m.username)) + "\",";
-  json += "\"mqttPass\":\"" + jsonEscape(String(m.password)) + "\",";
+  json += "\"mqttPassConfigured\":" + String(m.password.length() ? "true" : "false") + ",";
   json += "\"mqttClientId\":\"" + jsonEscape(String(m.clientId)) + "\",";
   json += "\"mqttBaseTopic\":\"" + jsonEscape(String(m.baseTopic)) + "\",";
 
@@ -667,6 +854,11 @@ void Portal::handleGetConfig() {
           String(_frisquetManager.config().useSondeExterieure() ? "true" : "false") + ",";
   json += "\"useDS18B20\":" +
           String(_frisquetManager.config().useDS18B20() ? "true" : "false") + ",";
+  json += "\"useSondeExistante\":" + String(_frisquetManager.config().useSondeExistante() ? "true" : "false") + ",";
+  json += "\"useOpenMeteo\":" + String(_frisquetManager.config().useOpenMeteo() ? "true" : "false") + ",";
+  json += "\"weatherLatitude\":\"" + jsonEscape(_frisquetManager.config().weatherLatitude()) + "\",";
+  json += "\"weatherLongitude\":\"" + jsonEscape(_frisquetManager.config().weatherLongitude()) + "\",";
+  json += "\"weatherLocation\":\"" + jsonEscape(_frisquetManager.config().weatherLocation()) + "\",";
     // Zones présentes
     json += "\"useZone1\":" +
       String(_frisquetManager.config().useZone1() ? "true" : "false") + ",";
@@ -702,6 +894,50 @@ void Portal::handlePostConfig() {
   }
 
   auto& cfg = _frisquetManager.config();
+  // Valider la météo avant toute modification de configuration.
+  const String weatherFlag = _srv.hasArg("useOpenMeteo") ? _srv.arg("useOpenMeteo") : String(cfg.useOpenMeteo() ? "true" : "false");
+  const String latitude = _srv.hasArg("weatherLatitude") ? _srv.arg("weatherLatitude") : cfg.weatherLatitude();
+  const String longitude = _srv.hasArg("weatherLongitude") ? _srv.arg("weatherLongitude") : cfg.weatherLongitude();
+  const String location = _srv.hasArg("weatherLocation") ? _srv.arg("weatherLocation") : cfg.weatherLocation();
+  float lat = 0, lon = 0;
+  const bool coordinatesValid = latitude.length() <= 16 && longitude.length() <= 16
+      && strlen(latitude.c_str()) == latitude.length() && strlen(longitude.c_str()) == longitude.length()
+      && NumberParsing::finiteDecimal(latitude.c_str(), lat) && lat >= -90 && lat <= 90
+      && NumberParsing::finiteDecimal(longitude.c_str(), lon) && lon >= -180 && lon <= 180;
+  if ((weatherFlag != "true" && weatherFlag != "false") || location.length() > 200
+      || strlen(location.c_str()) != location.length()
+      || ((weatherFlag == "true" || !latitude.isEmpty() || !longitude.isEmpty()) && !coordinatesValid)
+      || (weatherFlag == "true" &&
+          (!parseBoolArg(_srv.arg("useSondeExt"), cfg.useSondeExterieure())
+           || parseBoolArg(_srv.arg("useDS18B20"), cfg.useDS18B20())
+           || parseBoolArg(_srv.arg("useSondeExistante"), cfg.useSondeExistante())))) {
+    _srv.send(400, "application/json; charset=utf-8", "{\"ok\":false,\"err\":\"Open-Meteo : sélectionner une sonde virtuelle et des coordonnées valides\"}");
+    return;
+  }
+  if (_srv.hasArg("useSondeExistante")) {
+    const String value = _srv.arg("useSondeExistante");
+    if (value != "true" && value != "false" && value != "1" && value != "0") {
+      _srv.send(400, "application/json; charset=utf-8", "{\"ok\":false,\"err\":\"Choix de sonde existante invalide\"}");
+      return;
+    }
+  }
+#if defined(OFV_SCREEN_V3)
+  uint16_t screenBrightness = cfg.displayBrightness(), screenTimeout = cfg.displayTimeout();
+  bool validScreen = true;
+  for (const char* name : {"displayEnabled", "displayFlip", "displayAutoCycle"}) {
+    if (_srv.hasArg(name)) {
+      const String value = _srv.arg(name);
+      if (value != "true" && value != "false") validScreen = false;
+    }
+  }
+  if ((_srv.hasArg("displayBrightness") && !parseDecimalArg(_srv.arg("displayBrightness"), 1, 255, screenBrightness))
+      || (_srv.hasArg("displayTimeout") && !parseDecimalArg(_srv.arg("displayTimeout"), 0, 3600, screenTimeout))) validScreen = false;
+  if (!validScreen) {
+    _srv.send(400, "application/json; charset=utf-8",
+              "{\"ok\":false,\"err\":\"Écran : luminosité de 1 à 255, veille de 0 à 3600 secondes, options true/false\"}");
+    return;
+  }
+#endif
   // Ne jamais renvoyer le mot de passe dans GET /api/config. Un champ vide
   // conserve la valeur existante ; valider avant toute mutation de paramètres.
   const String portalPassword = _srv.arg("portalPassword");
@@ -747,6 +983,21 @@ void Portal::handlePostConfig() {
       lnaBypass = value == "true" || value == "1";
     }
   }
+  // Refuser ce que le core Wi-Fi ou le broker n'accepteraient pas, avant toute modification.
+  // Un mot de passe Wi-Fi vide n'est pas contrôlé : réseau ouvert.
+  const char* invalidNetwork = nullptr;
+  if (_srv.hasArg("wifiHostname") && !isValidHostname(_srv.arg("wifiHostname")))
+    invalidNetwork = "Hostname invalide (1 à 31 caractères : lettres, chiffres et tirets, sans tiret au début ni à la fin)";
+  else if (_srv.hasArg("wifiSsid") && !fitsBytes(_srv.arg("wifiSsid"), 32))
+    invalidNetwork = "SSID trop long (32 octets au plus)";
+  else if (!_srv.arg("wifiPass").isEmpty() && !isValidWifiPassword(_srv.arg("wifiPass")))
+    invalidNetwork = "Mot de passe Wi-Fi invalide (8 à 63 caractères, ou 64 chiffres hexadécimaux)";
+  else if (_srv.hasArg("mqttBaseTopic") && !isValidMqttBaseTopic(_srv.arg("mqttBaseTopic")))
+    invalidNetwork = "Préfixe MQTT invalide (sans + ni #)";
+  if (invalidNetwork) {
+    _srv.send(400, "application/json; charset=utf-8", String("{\"ok\":false,\"err\":\"") + invalidNetwork + "\"}");
+    return;
+  }
 
   auto& w = _frisquetManager.config().getWiFiOptions();
   auto& m = _frisquetManager.config().getMQTTOptions();
@@ -754,7 +1005,10 @@ void Portal::handlePostConfig() {
   // Champs WiFi
   if (_srv.hasArg("wifiHostname")) w.hostname = _srv.arg("wifiHostname");
   if (_srv.hasArg("wifiSsid"))     w.ssid     = _srv.arg("wifiSsid");
-  if (_srv.hasArg("wifiPass"))     w.password = _srv.arg("wifiPass");
+  // Mot de passe vide ou absent : conserver celui enregistré. L'effacement
+  // (réseau ouvert, broker sans mot de passe) est demandé explicitement.
+  if (_srv.hasArg("wifiPass") && !_srv.arg("wifiPass").isEmpty()) w.password = _srv.arg("wifiPass");
+  else if (parseBoolArg(_srv.arg("wifiPassClear"), false)) w.password = "";
 
   // IP statique / DHCP
   if (_srv.hasArg("wifiStatic")) {
@@ -808,7 +1062,8 @@ void Portal::handlePostConfig() {
   if (_srv.hasArg("mqttHost"))     m.host     = _srv.arg("mqttHost");
   if (_srv.hasArg("mqttPort"))     m.port     = (uint16_t)_srv.arg("mqttPort").toInt();
   if (_srv.hasArg("mqttUser"))     m.username = _srv.arg("mqttUser");
-  if (_srv.hasArg("mqttPass"))     m.password = _srv.arg("mqttPass");
+  if (_srv.hasArg("mqttPass") && !_srv.arg("mqttPass").isEmpty()) m.password = _srv.arg("mqttPass");
+  else if (parseBoolArg(_srv.arg("mqttPassClear"), false)) m.password = "";
   if (_srv.hasArg("mqttClientId")) m.clientId = _srv.arg("mqttClientId");
   if (_srv.hasArg("mqttBaseTopic"))m.baseTopic= _srv.arg("mqttBaseTopic");
 
@@ -825,6 +1080,11 @@ void Portal::handlePostConfig() {
       return;
     }
   }
+
+  cfg.useOpenMeteo(weatherFlag == "true");
+  cfg.weatherLatitude(latitude);
+  cfg.weatherLongitude(longitude);
+  cfg.weatherLocation(location);
 
   // --- Frisquet: booleans ---
   if (_srv.hasArg("useConnect")) {
@@ -849,6 +1109,9 @@ void Portal::handlePostConfig() {
     bool cur = _frisquetManager.config().useDS18B20();
     bool v = parseBoolArg(_srv.arg("useDS18B20"), cur);
     _frisquetManager.config().useDS18B20(v);
+  }
+  if (_srv.hasArg("useSondeExistante")) {
+    cfg.useSondeExistante(parseBoolArg(_srv.arg("useSondeExistante"), cfg.useSondeExistante()));
   }
     if (_srv.hasArg("useZone1")) {
       bool cur = _frisquetManager.config().useZone1();
@@ -905,6 +1168,13 @@ void Portal::handlePostConfig() {
   }
 
   if (changePortalPassword) cfg.portalPassword(portalPassword);
+#if defined(OFV_SCREEN_V3)
+  if (_srv.hasArg("displayEnabled")) cfg.displayEnabled(_srv.arg("displayEnabled") == "true");
+  if (_srv.hasArg("displayFlip")) cfg.displayFlip(_srv.arg("displayFlip") == "true");
+  if (_srv.hasArg("displayAutoCycle")) cfg.displayAutoCycle(_srv.arg("displayAutoCycle") == "true");
+  cfg.displayBrightness(static_cast<uint8_t>(screenBrightness));
+  cfg.displayTimeout(screenTimeout);
+#endif
   if (hasBandwidth) cfg.radioRxBandwidth(rxBandwidth);
   if (hasBypass) cfg.radioLnaBypass(lnaBypass);
   _frisquetManager.config().save();
@@ -1039,7 +1309,7 @@ void Portal::handleStatus() {
   String json = "{";
   json += "\"apRunning\":"     + String(ap  ? "true" : "false") + ",";
   json += "\"staConnected\":"  + String(sta ? "true" : "false") + ",";
-  json += "\"ssid\":\""        + ssid + "\",";
+  json += "\"ssid\":\""        + jsonEscape(ssid) + "\",";
   json += "\"ip\":\""          + ip.toString() + "\",";
   json += "\"rssi\":"          + String(rssi) + ",";
   json += "\"uptimeMs\":"      + String(upMs) + ",";
@@ -1051,8 +1321,30 @@ void Portal::handleStatus() {
   _srv.send(200, "application/json; charset=utf-8", json);
 }
 
+// Les outils de diagnostic n'émettent qu'au nom d'un module émulé par la
+// passerelle. En Connect passif, l'identité et l'association du Connect sont
+// celles de la box observée, et celles d'un satellite physique sont apprises en
+// l'observant : n'émettre en leur nom ni lecture mémoire, ni trame brute du Connect.
+static bool passiveConnect(Config& cfg) {
+  return cfg.useConnect() && cfg.useConnectPassive();
+}
+
+static void selectDiagnosticSender(FrisquetManager& manager, uint8_t& idExpediteur, uint8_t& idAssociation) {
+  idExpediteur = 0x00;
+  idAssociation = 0x00;
+  if(manager.config().useConnect() && !passiveConnect(manager.config()) && manager.connect().estAssocie()) {
+    idExpediteur = ID_CONNECT;
+    idAssociation = manager.connect().getIdAssociation();
+  } else if(manager.config().useSatelliteZ1() && manager.config().useSatelliteVirtualZ1()
+            && manager.satelliteZ1().estAssocie()) {
+    idExpediteur = ID_ZONE_1;
+    idAssociation = manager.satelliteZ1().getIdAssociation();
+  }
+}
+
 void Portal::handleSendRadio() {
   if (!requireDeveloperMode()) return;
+  if (!requireRadioAvailable()) return;
   if (_srv.method() != HTTP_POST) {
     _srv.send(405, "application/json; charset=utf-8",
               "{\"ok\":false,\"err\":\"Méthode non autorisée\"}");
@@ -1095,6 +1387,13 @@ void Portal::handleSendRadio() {
     return;
   }
 
+  // Octet 1 de l'en-tête : expéditeur.
+  if (passiveConnect(_frisquetManager.config()) && payloadLength > 1 && payload[1] == ID_CONNECT) {
+    _srv.send(403, "application/json; charset=utf-8",
+              "{\"ok\":false,\"err\":\"Connect passif : émission au nom du Connect refusée\"}");
+    return;
+  }
+
   // Ne pas écraser un vrai paquet RX en attente de traitement par loop().
   if (FrisquetRadio::receivedFlag || FrisquetRadio::interruptReceive) {
     _srv.send(409, "application/json; charset=utf-8",
@@ -1126,6 +1425,18 @@ void Portal::handleSendRadio() {
   _srv.send(200, "application/json; charset=utf-8", "{\"ok\":true}");
 }
 
+bool Portal::requireRadioAvailable(bool cancelPending) {
+  // L'association peut interrompre une observation, jamais une mise à jour ou
+  // un redémarrage. Appeler après validation de la demande d'association.
+  if (cancelPending && !_frisquetManager.radio().suspended())
+    _frisquetManager.radio().cancelOperations();
+  if (!_frisquetManager.radio().busy()) return true;
+  _srv.sendHeader("Retry-After", "1");
+  _srv.send(503, "application/json; charset=utf-8",
+            "{\"ok\":false,\"err\":\"Radio occupée, réessayez dans un instant\"}");
+  return false;
+}
+
 bool Portal::requireDeveloperMode() {
   if (_frisquetManager.config().developerMode()) return true;
   _srv.send(403, "application/json; charset=utf-8",
@@ -1140,6 +1451,7 @@ void Portal::handleRadioLogsPage() {
 
 void Portal::handleMemoryRead() {
   if (!requireDeveloperMode()) return;
+  if (!requireRadioAvailable()) return;
   if (_srv.method() != HTTP_GET) {
     _srv.send(405, "application/json; charset=utf-8",
               "{\"ok\":false,\"err\":\"Méthode non autorisée\"}");
@@ -1158,18 +1470,24 @@ void Portal::handleMemoryRead() {
   }
 
   if (_srv.hasArg("len")) {
-    char* end = nullptr;
-    unsigned long v = strtoul(_srv.arg("len").c_str(), &end, 10);
-    if (!end || *end != '\0' || v == 0 || v > 256) {
+    if (!parseDecimalArg(_srv.arg("len"), 1, 256, len)) {
       _srv.send(400, "application/json; charset=utf-8",
                 "{\"ok\":false,\"err\":\"Paramètre len invalide (1..256)\"}");
       return;
     }
-    len = static_cast<uint16_t>(v);
   }
 
   if (start > 0xFFFF - (len - 1)) {
     len = static_cast<uint16_t>(0xFFFF - start + 1);
+  }
+
+  uint8_t idExpediteur = 0x00;
+  uint8_t idAssociation = 0x00;
+  selectDiagnosticSender(_frisquetManager, idExpediteur, idAssociation);
+  if (idExpediteur == 0x00) {
+    _srv.send(400, "application/json; charset=utf-8",
+              "{\"ok\":false,\"err\":\"Aucun module émetteur associé (Connect actif ou satellite Z1 virtuel)\"}");
+    return;
   }
 
   uint16_t errorAddrs[256];
@@ -1215,24 +1533,10 @@ void Portal::handleMemoryRead() {
     byte resp[32];
     size_t respLen = sizeof(resp);
 
-   uint8_t idExpediteur = 0x00;
-   uint8_t idAssociation = 0x00;
-    if(_frisquetManager.config().useConnect() && _frisquetManager.connect().estAssocie()) {
-      idExpediteur = ID_CONNECT;
-      idAssociation = _frisquetManager.connect().getIdAssociation();
-    } else if(_frisquetManager.config().useSatelliteZ1() && _frisquetManager.satelliteZ1().estAssocie()) {
-      idExpediteur = ID_ZONE_1;
-      idAssociation = _frisquetManager.satelliteZ1().getIdAssociation();
-    }
-    if(idExpediteur == 0x00) {
-      _srv.send(400, "application/json; charset=utf-8",
-                "{\"ok\":false,\"err\":\"Aucun module émetteur associé (Connect ou Satellite Z1)\"}");
-      return;
-    }
 
     int16_t err = _frisquetManager.radio().sendAsk(
         idExpediteur,
-        ID_CHAUDIERE,
+        _frisquetManager.config().boilerId(),
         idAssociation,
         ++s_memoryMessageId,
         0x01,
@@ -1292,6 +1596,7 @@ void Portal::handleMemoryRead() {
 
 void Portal::handleMemoryScan() {
   if (!requireDeveloperMode()) return;
+  if (!requireRadioAvailable()) return;
   if (_srv.method() != HTTP_GET) {
     _srv.send(405, "application/json; charset=utf-8",
               "{\"ok\":false,\"err\":\"Méthode non autorisée\"}");
@@ -1312,25 +1617,19 @@ void Portal::handleMemoryScan() {
   }
 
   if (_srv.hasArg("max")) {
-    char* end = nullptr;
-    unsigned long v = strtoul(_srv.arg("max").c_str(), &end, 10);
-    if (!end || *end != '\0' || v == 0 || v > 512) {
+    if (!parseDecimalArg(_srv.arg("max"), 1, 512, maxScan)) {
       _srv.send(400, "application/json; charset=utf-8",
                 "{\"ok\":false,\"err\":\"Paramètre max invalide (1..512)\"}");
       return;
     }
-    maxScan = static_cast<uint16_t>(v);
   }
 
   if (_srv.hasArg("step")) {
-    char* end = nullptr;
-    unsigned long v = strtoul(_srv.arg("step").c_str(), &end, 10);
-    if (!end || *end != '\0' || v == 0 || v > 256) {
+    if (!parseDecimalArg(_srv.arg("step"), 1, 256, step)) {
       _srv.send(400, "application/json; charset=utf-8",
                 "{\"ok\":false,\"err\":\"Paramètre step invalide (1..256)\"}");
       return;
     }
-    step = static_cast<uint16_t>(v);
   }
 
   if (_srv.hasArg("stopOnValid")) {
@@ -1345,16 +1644,10 @@ void Portal::handleMemoryScan() {
 
    uint8_t idExpediteur = 0x00;
    uint8_t idAssociation = 0x00;
-    if(_frisquetManager.config().useConnect() && _frisquetManager.connect().estAssocie()) {
-      idExpediteur = ID_CONNECT;
-      idAssociation = _frisquetManager.connect().getIdAssociation();
-    } else if(_frisquetManager.config().useSatelliteZ1() && _frisquetManager.satelliteZ1().estAssocie()) {
-      idExpediteur = ID_ZONE_1;
-      idAssociation = _frisquetManager.satelliteZ1().getIdAssociation();
-    }
+    selectDiagnosticSender(_frisquetManager, idExpediteur, idAssociation);
     if(idExpediteur == 0x00) {
       _srv.send(400, "application/json; charset=utf-8",
-                "{\"ok\":false,\"err\":\"Aucun module émetteur associé (Connect ou Satellite Z1)\"}");
+                "{\"ok\":false,\"err\":\"Aucun module émetteur associé (Connect actif ou satellite Z1 virtuel)\"}");
       return;
     }
 
@@ -1365,7 +1658,7 @@ void Portal::handleMemoryScan() {
 
     int16_t err = _frisquetManager.radio().sendAsk(
         idExpediteur,
-        ID_CHAUDIERE,
+        _frisquetManager.config().boilerId(),
         idAssociation,
         ++s_memoryMessageId,
         0x01,
@@ -1444,6 +1737,8 @@ void Portal::handlePairConnect() {
     return;
   }
 
+  if (!requireRadioAvailable(true)) return;
+
   info("[PORTAIL] Demande d'association du module Connect");
 
   bool ok = false;
@@ -1485,6 +1780,8 @@ void Portal::handlePairSondeExt() {
     return;
   }
 
+  if (!requireRadioAvailable(true)) return;
+
   info("[PORTAIL] Demande d'association de la sonde extérieure");
 
   bool ok = false;
@@ -1524,6 +1821,8 @@ void Portal::handlePairSatelliteZ1() {
               "{\"ok\":false,\"err\":\"Satellite Z1 désactivé dans la configuration\"}");
     return;
   }
+
+  if (!requireRadioAvailable(true)) return;
 
   info("[PORTAIL] Demande d'association du Satellite Z1");
 
@@ -1567,6 +1866,8 @@ void Portal::handlePairSatelliteZ2() {
     return;
   }
 
+  if (!requireRadioAvailable(true)) return;
+
   info("[PORTAIL] Demande d'association du Satellite Z2");
 
   bool ok = false;
@@ -1608,6 +1909,8 @@ void Portal::handlePairSatelliteZ3() {
     return;
   }
 
+  if (!requireRadioAvailable(true)) return;
+
   info("[PORTAIL] Demande d'association du Satellite Z3");
 
   bool ok = false;
@@ -1643,6 +1946,8 @@ void Portal::handleRecupNetworkId() {
     return;
   }
 
+  if (!requireRadioAvailable(true)) return;
+
   info("[PORTAIL] Demande de récupération du NetworkID");
 
   if (_frisquetManager.recupererNetworkID()) {
@@ -1662,13 +1967,20 @@ void Portal::handleRecupNetworkId() {
 
 // -------------------- Utils --------------------
 
-void Portal::scheduleReboot(uint32_t delayMs) {
-  xTaskCreatePinnedToCore([](void* d){
-    uint32_t ms = (uint32_t)d;
+bool Portal::scheduleReboot(uint32_t delayMs) {
+  _frisquetManager.radio().suspend(FrisquetRadio::Pause::Reboot, true);
+  const auto result = xTaskCreatePinnedToCore([](void* d){
+    uint32_t ms = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d));
     vTaskDelay(ms / portTICK_PERIOD_MS);
     ESP.restart();
     vTaskDelete(NULL);
-  }, "rebooter", 2048, (void*)delayMs, 1, nullptr, ARDUINO_RUNNING_CORE);
+  }, "rebooter", 2048, reinterpret_cast<void*>(static_cast<uintptr_t>(delayMs)), 1, nullptr, ARDUINO_RUNNING_CORE);
+  if (result != pdPASS) {
+    _frisquetManager.radio().suspend(FrisquetRadio::Pause::Reboot, false);
+    error("[PORTAIL] Impossible de créer la tâche de redémarrage");
+    return false;
+  }
+  return true;
 }
 
 void Portal::startAp() {

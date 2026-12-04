@@ -72,19 +72,32 @@ public:
         const auto* bytes = static_cast<const uint8_t*>(value);
         nvs[current][key] = Bytes(bytes, bytes + size); return size;
     }
+    uint8_t getUChar(const char* key, uint8_t fallback) const {
+        uint8_t value = fallback;
+        if (isKey(key)) getBytes(key, &value, sizeof(value));
+        return value;
+    }
+    void putUChar(const char* key, uint8_t value) { putBytes(key, &value, sizeof(value)); }
     bool getBool(const char* key, bool fallback) const {
         bool value = fallback;
         if (isKey(key)) getBytes(key, &value, sizeof(value));
         return value;
     }
     void putBool(const char* key, bool value) { putBytes(key, &value, sizeof(value)); }
-    String getString(const char*, const char* fallback) const { return fallback; }
+    String getString(const char* key, const char* fallback) const {
+        if (!isKey(key)) return fallback;
+        return String(reinterpret_cast<const char*>(nvs.at(current).at(key).data()));
+    }
     float getFloat(const char*, float fallback) const { return fallback; }
-    uint16_t getUShort(const char*, uint16_t fallback) const { return fallback; }
+    uint16_t getUShort(const char* key, uint16_t fallback) const {
+        uint16_t value = fallback;
+        if (isKey(key)) getBytes(key, &value, sizeof(value));
+        return value;
+    }
     unsigned long getULong(const char*, unsigned long fallback) const { return fallback; }
-    void putString(const char*, const String&) {}
+    void putString(const char* key, const String& value) { putBytes(key, value.c_str(), value.length() + 1); }
     void putFloat(const char*, float) {}
-    void putUShort(const char*, uint16_t) {}
+    void putUShort(const char* key, uint16_t value) { putBytes(key, &value, sizeof(value)); }
     void putULong(const char*, unsigned long) {}
 };
 std::map<std::string, Preferences::Namespace> Preferences::nvs;
@@ -92,6 +105,7 @@ unsigned Preferences::legacyOpens = 0;
 '''
 code += without_includes(ROOT / 'src/Frisquet/NetworkID.h') + '\n'
 code += without_includes(ROOT / 'src/RadioSettings.h') + '\n'
+code += without_includes(ROOT / 'src/Frisquet/BoilerIdentity.h') + '\n'
 code += without_includes(ROOT / 'src/Config.h') + '\n'
 code += without_includes(ROOT / 'src/Config.cpp') + '\n'
 code += r'''
@@ -122,13 +136,57 @@ int main() {
     Config pairedReboot; pairedReboot.load(); expect(pairedReboot, pairedId);
     assert(Preferences::legacyOpens == 1);
     assert(Preferences::nvs.at("net-conf").count("net_id") == 1);
+    // Boiler identity defaults, validation, persistence and settings saves.
+    assert(!pairedReboot.boilerIdKnown() && pairedReboot.boilerId()==0x80);
+    assert(!pairedReboot.boilerId(0x20) && !pairedReboot.boilerIdKnown());
+    assert(pairedReboot.boilerId(0x84)); pairedReboot.save();
+    Config boilerReboot; boilerReboot.load();
+    assert(boilerReboot.boilerIdKnown() && boilerReboot.boilerId()==0x84 && boilerReboot.boilerMemoryOffset()==0xC8);
+    assert(!boilerReboot.boilerId(0x84)); boilerReboot.save();
+    Config settingsReboot; settingsReboot.load();assert(settingsReboot.boilerId()==0x84);
+    Preferences::nvs["sysconfig"]["boilerId"] = Preferences::Bytes(1,0x42);
+    Config invalidBoiler;invalidBoiler.load();assert(!invalidBoiler.boilerIdKnown() && invalidBoiler.boilerId()==0x80);
+    assert(invalidBoiler.boilerId(0x80));invalidBoiler.save();
+    Config defaultConfirmed;defaultConfirmed.load();assert(defaultConfirmed.boilerIdKnown() && defaultConfirmed.boilerMemoryOffset()==0);
     // Current installations and fresh installations without a legacy ID.
     reset(); seed("sysconfig", "networkID", pairedId);
     Config current; current.load(); expect(current, pairedId);
     assert(Preferences::legacyOpens == 0);
+    assert(!current.useSondeExistante()); // Une ancienne configuration n'invente pas une sonde.
+    for (unsigned mode : {0U, 1U, 2U, 3U}) {
+        current.useSondeExterieure(mode >= 2);
+        current.useDS18B20(mode == 3);
+        current.useSondeExistante(mode == 1);
+        current.save();
+        Config probeReboot; probeReboot.load();
+        assert(probeReboot.useSondeExistante() == (mode == 1));
+        assert(probeReboot.useSondeExterieure() == (mode >= 2));
+        assert(probeReboot.useDS18B20() == (mode == 3));
+        probeReboot.save(); // Une sauvegarde sans changement conserve la sélection.
+        Config again; again.load(); assert(again.useSondeExistante() == (mode == 1));
+    }
+    current.useSondeExterieure(true); current.useDS18B20(false);
+    current.useOpenMeteo(true); current.weatherLatitude("0"); current.weatherLongitude("-1.234567");
+    current.weatherLocation("Maison test"); current.save();
+    Config weather; weather.load();
+    assert(weather.useOpenMeteo() && weather.weatherLatitude() == "0" && weather.weatherLongitude() == "-1.234567");
+    assert(weather.weatherLocation() == "Maison test");
+    weather.useDS18B20(true); assert(!weather.useOpenMeteo());
+    weather.useDS18B20(false); weather.useSondeExistante(true); assert(!weather.useOpenMeteo());
+    current.useSondeExistante(true);
+    assert(!current.useSondeExterieure() && !current.useDS18B20());
+    current.useSondeExterieure(true); assert(!current.useSondeExistante());
     reset(); Config fresh; fresh.load(); expect(fresh, NetworkID());
     reset(); Preferences::nvs["net-conf"];
     Config noLegacyId; noLegacyId.load(); expect(noLegacyId, NetworkID());
+    assert(noLegacyId.displayEnabled() && noLegacyId.displayBrightness() == 96 && noLegacyId.displayTimeout() == 60);
+    assert(!noLegacyId.displayFlip() && !noLegacyId.displayAutoCycle());
+    noLegacyId.displayEnabled(false); noLegacyId.displayBrightness(22); noLegacyId.displayTimeout(0);
+    noLegacyId.displayFlip(true); noLegacyId.displayAutoCycle(true); noLegacyId.save();
+    Config screenReboot; screenReboot.load();
+    assert(!screenReboot.displayEnabled() && screenReboot.displayBrightness() == 22 && screenReboot.displayTimeout() == 0);
+    assert(screenReboot.displayFlip() && screenReboot.displayAutoCycle());
+    screenReboot.displayTimeout(3601); assert(screenReboot.displayTimeout() == 60);
     puts("OK: current pairing preserved across reboot/settings saves, legacy migration, fresh NVS");
 }
 '''

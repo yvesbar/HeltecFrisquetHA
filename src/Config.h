@@ -5,14 +5,26 @@
 #include "MQTT/MqttManager.h"
 #include "Frisquet/NetworkID.h"
 #include "RadioSettings.h"
+#include "Frisquet/BoilerIdentity.h"
 
 class Config {
     private:
         OFVNetworkManager::Options _wifiOpts;
         MqttManager::Options _mqttOpts;
         NetworkID _networkId;
+        uint8_t _boilerId = BoilerIdentity::DEFAULT_ID;
+        bool _boilerIdKnown = false;
 
         Preferences _preferences;
+        // Faux si la configuration n'a pas pu être lue : les valeurs par défaut
+        // en mémoire ne doivent alors pas écraser celles enregistrées.
+        bool _loaded = false;
+
+        bool _displayEnabled = true;
+        uint8_t _displayBrightness = 96;
+        uint16_t _displayTimeout = 60;
+        bool _displayFlip = false;
+        bool _displayAutoCycle = false;
 
         bool _useConnect = false;
         bool _developerMode = false;
@@ -22,6 +34,9 @@ class Config {
         bool _useConnectPassive = false;
         bool _useSondeExterieure = false;
         bool _useDS18B20 = false;
+        bool _useOpenMeteo = false;
+        String _weatherLatitude, _weatherLongitude, _weatherLocation;
+        bool _useSondeExistante = false;
         bool _useSatelliteZ1 = false;
         bool _useSatelliteZ2 = false;
         bool _useSatelliteZ3 = false;
@@ -36,6 +51,17 @@ class Config {
         void load();
         void save();
 
+        bool displayEnabled() const { return _displayEnabled; }
+        void displayEnabled(bool value) { _displayEnabled = value; }
+        uint8_t displayBrightness() const { return _displayBrightness; }
+        void displayBrightness(uint8_t value) { _displayBrightness = value ? value : 1; }
+        uint16_t displayTimeout() const { return _displayTimeout; }
+        void displayTimeout(uint16_t value) { _displayTimeout = value <= 3600 ? value : 60; }
+        bool displayFlip() const { return _displayFlip; }
+        void displayFlip(bool value) { _displayFlip = value; }
+        bool displayAutoCycle() const { return _displayAutoCycle; }
+        void displayAutoCycle(bool value) { _displayAutoCycle = value; }
+
         bool developerMode() const { return _developerMode; }
         void developerMode(bool enabled) { _developerMode = enabled; }
         const String& portalPassword() const { return _portalPassword; }
@@ -49,13 +75,43 @@ class Config {
         MqttManager::Options& getMQTTOptions() { return _mqttOpts; }
         NetworkID& getNetworkID() { return _networkId; }
         void setNetworkID(NetworkID networkId) { _networkId = networkId; }
+        uint8_t boilerId() const { return _boilerId; }
+        bool boilerIdKnown() const { return _boilerIdKnown; }
+        uint16_t boilerMemoryOffset() const { return BoilerIdentity::memoryOffset(_boilerId); }
+        // Renvoie true uniquement si une nouvelle identité doit être sauvegardée.
+        bool boilerId(uint8_t id) {
+            if (!BoilerIdentity::valid(id)) return false;
+            const bool changed = !_boilerIdKnown || _boilerId != id;
+            _boilerId = id;
+            _boilerIdKnown = true;
+            return changed;
+        }
 
         bool useConnect() { return _useConnect; }
         bool useConnect(bool useConnect) { _useConnect = useConnect; return _useConnect; }
         bool useConnectPassive() { return _useConnectPassive; }
         bool useConnectPassive(bool useConnectPassive) { _useConnectPassive = useConnectPassive; return _useConnectPassive; }
         bool useSondeExterieure() { return _useSondeExterieure; }
-        bool useSondeExterieure(bool useSondeExterieure) { _useSondeExterieure = useSondeExterieure; return _useSondeExterieure; }
+        bool useSondeExterieure(bool useSondeExterieure) {
+            _useSondeExterieure = useSondeExterieure;
+            if (useSondeExterieure) _useSondeExistante = false;
+            return _useSondeExterieure;
+        }
+        // Choix d'affichage/configuration : une sonde déjà reliée à la chaudière
+        // ne doit jamais activer l'émulation radio d'une sonde extérieure.
+        bool useSondeExistante() const { return _useSondeExistante; }
+        void useSondeExistante(bool enabled) {
+            _useSondeExistante = enabled;
+            if (enabled) { _useSondeExterieure = false; _useDS18B20 = false; }
+        }
+        bool useOpenMeteo() const { return _useOpenMeteo && _useSondeExterieure && !_useDS18B20; }
+        void useOpenMeteo(bool enabled) { _useOpenMeteo = enabled; }
+        const String& weatherLatitude() const { return _weatherLatitude; }
+        void weatherLatitude(const String& value) { _weatherLatitude = value; }
+        const String& weatherLongitude() const { return _weatherLongitude; }
+        void weatherLongitude(const String& value) { _weatherLongitude = value; }
+        const String& weatherLocation() const { return _weatherLocation; }
+        void weatherLocation(const String& value) { _weatherLocation = value; }
         bool useDS18B20() { return _useDS18B20; }
         bool useDS18B20(bool useDS18B20) { _useDS18B20 = useDS18B20; return _useDS18B20; }
         bool useSatelliteZ1() { return _useSatelliteZ1; }

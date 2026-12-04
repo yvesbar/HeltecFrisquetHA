@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include <WiFi.h>
 #include <WiFiClient.h>
 #include <PubSubClient.h>
 #include <vector>
@@ -38,7 +39,19 @@ public:
     });
   }
 
-  bool loop() { if (!_mqtt.connected()) reconnect(); return _mqtt.loop(); }
+  bool loop() {
+    if (!_mqtt.connected()) {
+      // connect() bloque jusqu'à ~3 s si le broker est injoignable : espacer
+      // les essais pour ne pas figer le portail web et la radio.
+      if (_opts.host.isEmpty() || !WiFi.isConnected()) return false;
+      const uint32_t now = millis();
+      if (_triedOnce && now - _lastAttemptMs < kRetryMs) return false;
+      _triedOnce = true;
+      _lastAttemptMs = now;
+      reconnect();
+    }
+    return _mqtt.loop();
+  }
   bool connected() { return _mqtt.connected(); }
 
   // --- Device & Entity registration ---
@@ -116,8 +129,12 @@ public:
   }
 
   bool publishState(const MqttEntity& e, float value, uint8_t decimals = 2) {
+    return publishState(e.stateTopic, value, decimals);
+  }
+
+  bool publishState(const MqttTopic& topic, float value, uint8_t decimals = 2) {
     char buf[32]; dtostrf(value, 0, decimals, buf);
-    return publishState(e, String(buf));
+    return publishRaw(topic.full, buf, topic.qos, topic.retain);
   }
 
   bool publishJson(const MqttTopic& topic, const JsonDocument& doc) {
@@ -156,6 +173,9 @@ private:
   PubSubClient _mqtt;
   Options _opts;
   const size_t _bufferSize = 4096;
+  static constexpr uint32_t kRetryMs = 15000;
+  uint32_t _lastAttemptMs = 0;
+  bool _triedOnce = false;
 
   std::map<String, MqttDevice*> _devices;
   std::vector<String> _removedDiscoveryTopics;
@@ -168,10 +188,19 @@ private:
 
   void reconnect() {
     if (_mqtt.connected()) return;
+    // Dernière volonté : si la passerelle disparaît sans se déconnecter (coupure,
+    // plantage, perte du Wi-Fi), le broker publie « offline » sur la disponibilité
+    // de l'appareil. Une connexion n'en porte qu'une : celle du premier appareil.
+    const MqttDevice* will = _devices.empty() ? nullptr : _devices.begin()->second;
+    if (will && !will->availabilityTopic.full.length()) will = nullptr;
     if (_mqtt.connect(_opts.clientId.c_str(),
                       _opts.username.length()? _opts.username.c_str(): nullptr,
                       _opts.password.length()? _opts.password.c_str(): nullptr,
-                      nullptr, 0, false, nullptr, _opts.cleanSession)) {
+                      will ? will->availabilityTopic.full.c_str() : nullptr,
+                      will ? will->availabilityTopic.qos : 0,
+                      will ? will->availabilityTopic.retain : false,
+                      will ? will->payloadNotAvailable.c_str() : nullptr,
+                      _opts.cleanSession)) {
 
       // Birth de chaque device + (re)publication des discovery + resubscribe
       for (auto i : _devices) {

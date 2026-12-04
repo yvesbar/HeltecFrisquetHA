@@ -1,6 +1,11 @@
 #include "FrisquetManager.h"
 #include "Version.h"
+#include "Frisquet/StockageHistorique.h"
 #include "Buffer.h"
+
+namespace {
+volatile uint32_t instantReceptionMs = 0;
+}
 
 FrisquetManager::FrisquetManager(FrisquetRadio &radio, Config &cfg, MqttManager &mqtt)
     :   _radio(radio), _cfg(cfg), _mqtt(mqtt),
@@ -11,6 +16,7 @@ FrisquetManager::FrisquetManager(FrisquetRadio &radio, Config &cfg, MqttManager 
 
 void FrisquetManager::begin()
 {
+    if (!monterStockageHistorique()) warning(String("[HISTORIQUE] ") + erreurStockageHistorique());
     // Init radio
     _radio.init(_cfg.radioRxBandwidth(), _cfg.radioLnaBypass());
     _radio.setNetworkID(_cfg.getNetworkID());
@@ -94,6 +100,7 @@ void FrisquetManager::begin()
     _radio.onReceive([]()
                      {
     if(!FrisquetRadio::interruptReceive) {
+        instantReceptionMs = millis();
         FrisquetRadio::receivedFlag = true;
     } });
     _radio.startReceive();
@@ -103,9 +110,19 @@ void FrisquetManager::loop()
 {
     uint32_t now = millis();
 
-    if (FrisquetRadio::receivedFlag || _radio.hasReceivedPacket() || _radio.hasBufferedPacket()) {
+    _radio.pollObservation();
+    _satelliteZ1.pollObservation();
+    _satelliteZ2.pollObservation();
+    _satelliteZ3.pollObservation();
+    // Vérifier configuration/annulation avant une éventuelle émission. Les
+    // résultats doivent aussi être consommés avant le retour busy().
+    _connect.pollReads();
+    if (_radio.busy()) return;
+
+    if (_radio.hasPendingPacket()) {
         onRadioReceive();
     }
+    if (_radio.busy()) return;
 
     if(_cfg.useZone1()) _zone1.loop();
     if(_cfg.useZone2()) _zone2.loop();
@@ -114,6 +131,7 @@ void FrisquetManager::loop()
     if (_cfg.useConnect()) {
         _connect.loop();
     }
+    if (_radio.busy()) return;
     
     if (_cfg.useSondeExterieure()) {
         _sondeExterieure.loop();
@@ -127,6 +145,15 @@ void FrisquetManager::loop()
     }
     if (_cfg.useSatelliteZ3()) {
         _satelliteZ3.loop();
+    }
+    // Les écritures de zone passent après les lectures, la sonde et les satellites.
+    if (_cfg.useConnect()) _connect.envoiZones();
+    // Laisser finir la salve du Connect avant de parcourir les fichiers en flash.
+    constexpr uint32_t silenceAvantHistoriqueMs = 2000;
+    if (_chaudiere.historiqueEnAttente() && !_radio.busy()
+        && uint32_t(millis() - _radio.lastActivityMs()) >= silenceAvantHistoriqueMs
+        && !_radio.hasPendingPacket()) {
+        _chaudiere.traiterHistorique();
     }
 }
 
@@ -177,9 +204,11 @@ void FrisquetManager::onRadioReceive()
     float rssi = NAN;
     int16_t err = RADIOLIB_ERR_NONE;
 
+    uint32_t reception = millis();
     // Priorité au paquet matériel : traiter le tampon logiciel en premier
     // pouvait effacer le drapeau d'une autre trame encore présente dans le SX1262.
     if (_radio.hasReceivedPacket()) {
+        if (FrisquetRadio::receivedFlag) reception = instantReceptionMs;
         FrisquetRadio::receivedFlag = false;
         err = _radio.readData(buff, 0);
 
@@ -197,7 +226,7 @@ void FrisquetManager::onRadioReceive()
         // Drapeau périmé : ne pas relire le matériel ni interrompre une réception
         // éventuellement en cours. Le registre IRQ est aussi vérifié par loop().
         FrisquetRadio::receivedFlag = false;
-        if (!_radio.popBufferedPacket(buff, length, &rssi)) return;
+        if (!_radio.popBufferedPacket(buff, length, &rssi, &reception)) return;
         info("[RADIO] Réutilisation paquet bufferisé : %d bytes", length);
     }
 
@@ -212,9 +241,10 @@ void FrisquetManager::onRadioReceive()
     }
 
     FrisquetRadio::RadioTrameHeader *header = (FrisquetRadio::RadioTrameHeader *)buff;
+    if (_cfg.useConnect() && !_cfg.useConnectPassive()) _connect.observerSatellite(buff, length, reception);
     if (_cfg.useConnect() &&
         (header->idDestinataire == _connect.getId() ||
-         (_cfg.useConnectPassive() && header->idExpediteur == _connect.getId() && header->idDestinataire == ID_CHAUDIERE))) {
+         (_cfg.useConnectPassive() && header->idExpediteur == _connect.getId() && BoilerIdentity::valid(header->idDestinataire)))) {
         info("[RADIO] Traitement données Connect");
         _connect.onReceive(buff, length);
     } else if (header->idDestinataire == _satelliteZ1.getId() && _cfg.useSatelliteZ1() && _cfg.useSatelliteVirtualZ1()) {
@@ -224,7 +254,7 @@ void FrisquetManager::onRadioReceive()
         info("[RADIO] Traitement données Satellite Z2");
         _satelliteZ2.onReceive(buff, length);
     } else if (header->idDestinataire == _satelliteZ3.getId() && _cfg.useSatelliteZ3() && _cfg.useSatelliteVirtualZ3()) {
-        info("[RADIO] Traitement données Satellite Z2");
+        info("[RADIO] Traitement données Satellite Z3");
         _satelliteZ3.onReceive(buff, length);
     } else if (header->idExpediteur == _satelliteZ1.getId() && _cfg.useSatelliteZ1() && !_cfg.useSatelliteVirtualZ1()) {
         info("[RADIO] Traitement données envoi Satellite Z1");
@@ -237,11 +267,12 @@ void FrisquetManager::onRadioReceive()
         _satelliteZ3.onReceive(buff, length);
     }
 
-    FrisquetRadio::interruptReceive = false;
+    if (!_radio.busy()) FrisquetRadio::interruptReceive = false;
 }
 
 
 bool FrisquetManager::recupererNetworkID() {
+    if (radio().busy()) return false;
     byte buff[RADIOLIB_SX126X_MAX_PACKET_LENGTH];
     size_t buffLength = 0;
     int16_t err;
@@ -272,11 +303,14 @@ bool FrisquetManager::recupererNetworkID() {
         ReadBuffer readBuffer = ReadBuffer(buff, buffLength);
         readBuffer.getBytes((byte*)&donnees, sizeof(donnees));
 
-        if(donnees.header.idExpediteur == ID_CHAUDIERE && donnees.header.type == FrisquetRadio::MessageType::ASSOCIATION) {
+        if(BoilerIdentity::valid(donnees.header.idExpediteur) &&
+           donnees.header.type == FrisquetRadio::MessageType::ASSOCIATION &&
+           donnees.length == 4 && !donnees.header.isAck() && !donnees.networkID.isBroadcast()) {
             info("[DEVICE] Réception trame d'association");
             info("[DEVICE] Récupération du NetworkID : %s.", byteArrayToHexString((byte*)&donnees.networkID, sizeof(NetworkID)).c_str());
             
             config().setNetworkID(donnees.networkID);
+            config().boilerId(donnees.header.idExpediteur);
             radio().setNetworkID(donnees.networkID);
             config().save();
             radio().startReceive();

@@ -4,6 +4,7 @@
 #include <functional>
 #include "../MQTT/MqttManager.h"
 #include "../Config.h"
+#include "HistoriqueVeille.h"
 
 class Chaudiere {
 public:
@@ -80,8 +81,11 @@ public:
     float getPuissanceInstantaneeECS() const { return _puissanceInstantaneeECS; }
     float getPuissanceInstantaneeChauffage() const { return _puissanceInstantaneeChauffage; }
 
-    void setConsommationECS(int16_t consommation);
-    void setConsommationChauffage(int16_t consommation);
+    bool historiqueEnAttente() const { return _collecteVeille.enAttente(); }
+    void traiterHistorique();
+    void setConsommationVeille(int16_t chauffage, int16_t ecs, uint32_t jour);
+    // Nombre de jours depuis le 01/01/1970 dans le calendrier de la chaudière, ou 0.
+    uint32_t getJourConsommation() const { return _jourConsommation; }
     int16_t getConsommationChauffage() const { return _consommationGazChauffage; }
     int16_t getConsommationECS() const { return _consommationGazECS; }
 
@@ -120,6 +124,8 @@ private:
     float _puissanceInstantaneeChauffage = NAN;
     float _pression = NAN;
 
+    CollecteVeille _collecteVeille;
+    uint32_t _jourConsommation = 0;
     int16_t _consommationGazECS = -1;
     int16_t _consommationGazChauffage = -1;
 
@@ -127,8 +133,23 @@ private:
     MODE_FONCTIONNEMENT _modeFonctionnement = MODE_FONCTIONNEMENT::FONCTIONNEMENT_INCONNU;
     uint16_t _modeFonctionnementRaw = 0xFFFF;
 
-    int16_t _lastPubConsommationECS = -1;
-    int16_t _lastPubConsommationChauffage = -1;
+    struct PublicationVeille {
+        MqttTopic sujetNumerique;
+        int16_t derniereValeurBrute = -1;
+        int16_t valeurDatee = -1;
+        uint32_t jour = 0;
+        bool enAttente = false;
+
+        void recevoir(int16_t valeur, uint32_t nouveauJour) {
+            if (valeur < 0 || !nouveauJour || nouveauJour < jour) return;
+            if (valeur == valeurDatee && nouveauJour == jour) return;
+            valeurDatee = valeur;
+            jour = nouveauJour;
+            enAttente = true;
+        }
+    };
+    PublicationVeille _publicationChauffage, _publicationEcs;
+    void publierConsommationVeille(const MqttEntity& entite, int16_t valeur, PublicationVeille& publication);
 
     int32_t _consommationAnnuelleChauffage = -1;
     int32_t _consommationAnnuelleECS = -1;
